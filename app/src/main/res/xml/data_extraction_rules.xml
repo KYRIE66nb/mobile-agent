@@ -1,16 +1,30 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
--->
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 及以上：云备份与换机传输分别设规则。 -->
 <data-extraction-rules>
     <cloud-backup>
+        <!-- 对话、附件和生成的文件只存在本机，不上传到备份账户。 -->
+        <exclude domain="database" path="." />
+        <exclude domain="file" path="shared-attachments/" />
+        <exclude domain="file" path="generated-tools/" />
+        <!-- 密文依赖本机 Keystore，迁移到其他设备后无法解密。 -->
         <exclude domain="file" path="datastore/model_settings.preferences_pb" />
+        <exclude domain="file" path="datastore/speech_settings.preferences_pb" />
+        <exclude domain="file" path="datastore/decision_settings.preferences_pb" />
+        <!-- 桌面桥配对凭据只对本机有效。 -->
+        <exclude domain="sharedpref" path="desktop_bridge.xml" />
+        <!-- 替身诊断含游戏画面截图，不随备份或换机带走。 -->
         <exclude domain="file" path="subtimer_diag/" />
         <exclude domain="file" path="subtimer_frames/" />
     </cloud-backup>
+    <!-- 换机时数据在两台手机间直接传输，不经过云端，因此保留对话。 -->
     <device-transfer>
+        <!-- 密文依赖本机 Keystore，迁移到其他设备后无法解密。 -->
         <exclude domain="file" path="datastore/model_settings.preferences_pb" />
+        <exclude domain="file" path="datastore/speech_settings.preferences_pb" />
+        <exclude domain="file" path="datastore/decision_settings.preferences_pb" />
+        <!-- 桌面桥配对凭据只对本机有效。 -->
+        <exclude domain="sharedpref" path="desktop_bridge.xml" />
+        <!-- 替身诊断含游戏画面截图，不随备份或换机带走。 -->
         <exclude domain="file" path="subtimer_diag/" />
         <exclude domain="file" path="subtimer_frames/" />
     </device-transfer>
