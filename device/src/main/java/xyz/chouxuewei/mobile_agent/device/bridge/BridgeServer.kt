@@ -118,9 +118,7 @@ class BridgeServer(
                     }
                 } else null
 
-                if (head.method == "OPTIONS") {
-                    writeResponse(output, 200, JSONObject().put("ok", true))
-                } else if (head.method == "GET" && head.path == "/screen") {
+                if (head.method == "GET" && head.path == "/screen") {
                     streamScreen(socket, output)
                     return
                 } else {
@@ -137,7 +135,7 @@ class BridgeServer(
     private fun isAuthorized(head: HttpHead): Boolean {
         val token = tokenProvider()
         return matches(head.authorization, "Bearer $token") ||
-            // 预览页 <img> 无法加 Authorization 头：仅 GET /screen 接受 ?token= 等价凭据。
+            // 已安装的旧版桌面端（0.2.0 及更早）把凭据放在画面流的网址里，仅 GET /screen 继续兼容。
             (head.method == "GET" && head.path == "/screen" && matches(head.queryParameter("token"), token))
     }
 
@@ -206,8 +204,6 @@ class BridgeServer(
         }
         output.write(("HTTP/1.1 $status $reason\r\n" +
             "Content-Type: application/json; charset=utf-8\r\n" +
-            "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Headers: Authorization, Content-Type\r\n" +
             (if (close) "Connection: close\r\n" else "") +
             "Content-Length: ${payload.size}\r\n\r\n").toByteArray(Charsets.UTF_8))
         output.write(payload)

@@ -218,7 +218,7 @@ ContextManager 是运行时中的独立职责，通过模型接口请求摘要�
 
 桥服务每次启动都新建独立的 `AccessibilityDeviceGateway`，只在 Android 11+ 通过无障碍服务驱动主屏：`takeScreenshot` 采集显示帧，`dispatchGesture` 执行坐标点按/长按与复杂手势，并提供全局导航、音量和应用启动。它不创建虚拟屏、不要求 Root；App 内 Agent 仍由 `PrototypeApplication` 单独持有 `AndroidDeviceGateway`，Root 检测和授权仍是 App 内设备工具的前置条件。两入口不共享 gateway 实例或 App 全局任务锁，桌面任务与 App 内任务应分时运行。
 
-安全边界：所有请求须带 `Bearer` 配对 token（`/screen` 预览允许 `?token=` 等价凭据以兼容浏览器 `<img>`）；token 仅经 `BridgePairingProvider` 对 `SHELL_UID` 的 `content call` 发放，本机其它应用调用抛 `SecurityException`。开关与 token 存在应用私有 `SharedPreferences`；桥会话排他，重复打开返回 `session_busy`。
+安全边界：所有请求须带 `Bearer` 配对 token（`/screen` 仍接受 `?token=`，仅为兼容 0.2.0 及更早的桌面端），响应不带跨域头，网页脚本无法读取；token 仅经 `BridgePairingProvider` 对 `SHELL_UID` 的 `content call` 发放，本机其它应用调用抛 `SecurityException`。开关与 token 存在应用私有 `SharedPreferences`；桥会话排他，重复打开返回 `session_busy`。
 
 桌面侧 `desktop/server/` 为零依赖 Python：`adb_setup.py` 经 adb 完成 discover→configure→enable_accessibility→pair→start_bridge→forward→ready；`android_use.py` 以 MCP stdio JSON-RPC 暴露 21 个 `aua_*` 工具，串行执行设备操作并以进程内与 `operation.lock` 防多实例并发。桌面运行时和 `adb_preview.py` 的浏览器页面共享同一桌面会话、最新帧和操作锁，页面同源且不把配对 token 写入 HTML；这份共享不延伸到 App 内 gateway。
 
