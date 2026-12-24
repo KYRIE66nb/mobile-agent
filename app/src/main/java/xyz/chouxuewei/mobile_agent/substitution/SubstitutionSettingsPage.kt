@@ -61,6 +61,7 @@ import xyz.chouxuewei.mobile_agent.core.substitution.TimerConfig
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerLayout
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerServiceState
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerSide
+import xyz.chouxuewei.mobile_agent.core.substitution.cellSampleRect
 import xyz.chouxuewei.mobile_agent.core.substitution.deriveAnchorBox
 import xyz.chouxuewei.mobile_agent.core.substitution.evaluateScene
 import xyz.chouxuewei.mobile_agent.prototype.PrototypeApplication
@@ -114,7 +115,7 @@ fun SubstitutionSettingsPage(app: PrototypeApplication) {
         }
         if (config.diagnosticsEnabled) {
             Text(
-                "诊断开启时记录观察序列与豆槽小块像素（不上传、限额滚动）；悬浮窗出现「漏了/错了」标记按钮",
+                "诊断开启时在应用私有目录记录观察序列、豆槽小块像素和事件时刻的游戏画面缩略图（不上传、限额滚动）；悬浮窗出现「漏了/错了」标记按钮",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -159,7 +160,9 @@ fun SubstitutionSettingsPage(app: PrototypeApplication) {
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { SubstitutionTimerCoordinator.startNow(consentLauncher) }) {
-                Text(if (state == TimerServiceState.DISABLED || state == TimerServiceState.NEEDS_PERMISSION) "开始（申请录屏授权）" else "会话进行中")
+                val idle = state == TimerServiceState.DISABLED ||
+                    state == TimerServiceState.NEEDS_PERMISSION || state == TimerServiceState.ERROR
+                Text(if (idle) "开始（申请录屏授权）" else "会话进行中")
             }
             if (state == TimerServiceState.MONITORING || state == TimerServiceState.WAITING_FOR_GAME) {
                 OutlinedButton(onClick = { SubstitutionTimerCoordinator.pause() }) { Text("暂停本次") }
@@ -324,12 +327,7 @@ private fun CalibrationPanel(config: TimerConfig, app: PrototypeApplication) {
             val sx = size.width / bmp.width; val sy = size.height / bmp.height
             for (side in listOf(TimerSide.SELF, TimerSide.ENEMY)) {
                 for (cell in previewLayout.dotCells(side, bmp.width, bmp.height)) {
-                    val wpx = cell[2] - cell[0]; val hpx = cell[3] - cell[1]
-                    val inset = (1f - config.tuning.cellInnerFraction) / 2f
-                    val l = (cell[0] + wpx * inset).toInt()
-                    val t = (cell[1] + hpx * inset).toInt()
-                    val r = (cell[2] - wpx * inset).toInt()
-                    val b = (cell[3] - hpx * inset).toInt()
+                    val (l, t, r, b) = cellSampleRect(cell, config.tuning.cellInnerFraction, config.tuning.sampleGrid)
                     val result = classifier.classify(
                         cellPixels(l, t, r, b, config.tuning.sampleGrid), side,
                     )
@@ -414,10 +412,11 @@ private fun CalibrationPanel(config: TimerConfig, app: PrototypeApplication) {
 @Composable
 private fun RectSliders(label: String, rect: NormalizedRect, onChange: (NormalizedRect) -> Unit) {
     Text(label, style = MaterialTheme.typography.bodySmall)
-    RectSliderRow("左", rect.left) { onChange(onChangeNorm(rect, l = it)) }
-    RectSliderRow("上", rect.top) { onChange(onChangeNorm(rect, t = it)) }
-    RectSliderRow("宽", rect.right - rect.left) { onChange(onChangeNorm(rect, rr = (rect.left + it).coerceAtMost(1f))) }
-    RectSliderRow("高", rect.bottom - rect.top) { onChange(onChangeNorm(rect, b = (rect.top + it).coerceAtMost(1f))) }
+    RectSliderRow("左", rect.left) { onChange(rect.adjusted(left = it)) }
+    RectSliderRow("上", rect.top) { onChange(rect.adjusted(top = it)) }
+    // 放大到边缘为止，不能把已经对好的左上角顶走
+    RectSliderRow("宽", rect.right - rect.left) { onChange(rect.adjusted(width = it.coerceAtMost(1f - rect.left))) }
+    RectSliderRow("高", rect.bottom - rect.top) { onChange(rect.adjusted(height = it.coerceAtMost(1f - rect.top))) }
 }
 
 @Composable
@@ -430,11 +429,6 @@ private fun RectSliderRow(name: String, value: Float, onChange: (Float) -> Unit)
         )
     }
 }
-
-private fun onChangeNorm(
-    r: NormalizedRect, l: Float? = null, t: Float? = null,
-    rr: Float? = null, b: Float? = null,
-) = NormalizedRect.of(l ?: r.left, t ?: r.top, rr ?: r.right, b ?: r.bottom)
 
 /** 锚点矩形内 grid×grid 网格采样（返回 ARGB）：供颜色盒推导与实时场景判定用。 */
 private fun sampleRectPixels(bmp: Bitmap, r: NormalizedRect, grid: Int = 8): IntArray {

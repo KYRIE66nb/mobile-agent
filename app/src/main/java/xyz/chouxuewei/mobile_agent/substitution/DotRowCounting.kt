@@ -3,6 +3,7 @@ package xyz.chouxuewei.mobile_agent.substitution
 import xyz.chouxuewei.mobile_agent.core.substitution.DotClassifier
 import xyz.chouxuewei.mobile_agent.core.substitution.DotState
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerSide
+import xyz.chouxuewei.mobile_agent.core.substitution.cellSampleRect
 import xyz.chouxuewei.mobile_agent.device.capture.FrameAccess
 
 /**
@@ -30,15 +31,10 @@ internal object DotRowCounting {
         onCell: ((DotClassifier.Result) -> Unit)? = null,
     ): List<DotState>? {
         val states = ArrayList<DotState>(cells.size)
-        val inset = (1f - cellInnerFraction) / 2f
         for (cell in cells) {
             if (!access.contains(cell[0], cell[1], cell[2], cell[3])) return null
             if (masked(cell)) { states += DotState.UNKNOWN; continue }
-            val w = cell[2] - cell[0]; val h = cell[3] - cell[1]
-            val l = (cell[0] + w * inset).toInt()
-            val t = (cell[1] + h * inset).toInt()
-            val r = (cell[2] - w * inset).toInt()
-            val b = (cell[3] - h * inset).toInt()
+            val (l, t, r, b) = cellSampleRect(cell, cellInnerFraction, grid)
             val result = classifier.classify(access.sample(l, t, r, b, grid), side)
             onCell?.invoke(result)
             states += result.state

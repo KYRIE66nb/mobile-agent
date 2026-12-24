@@ -3,6 +3,7 @@ package xyz.chouxuewei.mobile_agent.core.substitution
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /** 单个豆槽的视觉状态。UNKNOWN 用于爆闪/遮挡/无 HUD 等不可信帧，不参与计数。 */
@@ -86,10 +87,18 @@ data class DetectionTuning(
     val litGoldBox: RgbBox = RgbBox(180, 140, 0, 255, 255, 110),
     /** 金豆偏黄：G−B 至少该值（排除偏灰/偏白的高光）。 */
     val goldMinGMinusB: Int = 80,
-    /** 金豆偏黄：R−G 至多该值（爆炸/血条偏红，R 远大于 G）。 */
-    val goldMaxRMinusG: Int = 85,
+    /**
+     * 金豆偏黄：R−G 至多该值（爆炸/血条偏红，R 远大于 G）。
+     * 实录里金豆下半截是橙色 (250,146,5)、R−G 多在 90–110，原值 85 会丢掉约 15% 的豆体像素。
+     */
+    val goldMaxRMinusG: Int = 110,
     /** 熄灭豆槽颜色盒（深藏青）。 */
     val dimBox: RgbBox = RgbBox(0, 0, 0, 90, 100, 150),
+    /**
+     * 熄灭豆槽偏蓝：B−R 至少该值。实录豆槽 99.9% 的像素 B−R ≥ 46；只看颜色盒时，
+     * 任何暗景（黑灰转场、大招暗幕）都会被读成"整排全灭"，剩 1 豆时即误起算。
+     */
+    val dimMinBMinusR: Int = 20,
     /** 近黑下限：max(r,g,b) 不超过该值的像素既不算亮也不算灭（黑屏转场防"假全灭"）。 */
     val blackFloor: Int = 10,
     /** 菱形核心内命中点亮盒的像素占比 ≥ 该值且领先暗占比 [classifyMargin] → LIT。 */
@@ -148,7 +157,7 @@ class DotClassifier(private val tuning: DetectionTuning = DetectionTuning()) {
             // 点亮豆双色：未满=青蓝、满四=金色——任一盒命中都算点亮
             if (tuning.litCyanBox.contains(px) || isGold(px)) lit++
             else if (nearBlack(px, tuning.blackFloor)) continue      // 黑屏转场像素不投票
-            else if (tuning.dimBox.contains(px)) dim++
+            else if (isDimSlot(px)) dim++
         }
         val litRatio = lit / total.toFloat()
         val dimRatio = dim / total.toFloat()
@@ -168,6 +177,9 @@ class DotClassifier(private val tuning: DetectionTuning = DetectionTuning()) {
         val r = argb shr 16 and 0xFF; val g = argb shr 8 and 0xFF; val b = argb and 0xFF
         return g - b >= tuning.goldMinGMinusB && r - g <= tuning.goldMaxRMinusG
     }
+
+    private fun isDimSlot(argb: Int): Boolean =
+        tuning.dimBox.contains(argb) && (argb and 0xFF) - (argb shr 16 and 0xFF) >= tuning.dimMinBMinusR
 
     private fun nearBlack(argb: Int, floor: Int): Boolean {
         val r = argb shr 16 and 0xFF; val g = argb shr 8 and 0xFF; val b = argb and 0xFF
@@ -203,7 +215,19 @@ data class NormalizedRect(val left: Float, val top: Float, val right: Float, val
             (contentTop + bottom * contentHeight).toInt(),
         )
 
+    /** 校准滑杆用：任何取值都得到合法矩形。移动保持大小；尺寸有下限，框再小就采不到像素了。 */
+    fun adjusted(
+        left: Float = this.left, top: Float = this.top,
+        width: Float = right - this.left, height: Float = bottom - this.top,
+    ): NormalizedRect {
+        val w = width.coerceIn(MIN_ADJUSTED_SIZE, 1f); val h = height.coerceIn(MIN_ADJUSTED_SIZE, 1f)
+        val l = left.coerceIn(0f, 1f - w); val t = top.coerceIn(0f, 1f - h)
+        return of(l, t, l + w, t + h)
+    }
+
     companion object {
+        private const val MIN_ADJUSTED_SIZE = 0.01f
+
         fun of(l: Float, t: Float, r: Float, b: Float) =
             NormalizedRect(l.coerceIn(0f, 1f), t.coerceIn(0f, 1f), r.coerceIn(0f, 1f), b.coerceIn(0f, 1f))
     }
@@ -305,6 +329,25 @@ data class TimerLayout(
             )
         }
     }
+}
+
+/**
+ * 豆格 [l,t,r,b] 内的居中采样矩形（像素坐标，同序）。
+ * FrameAccess.sample 取每个子格的左上像素，直接内缩再取整会让采样重心偏左上 5–7% 豆距，
+ * 校准误差的容忍度随之左右不对称；这里按"采样点重心=格心"反推起点。
+ * 识别与校准预览都应使用本函数，否则预览判绿的框实际采的是另一处。
+ */
+fun cellSampleRect(cell: IntArray, innerFraction: Float, grid: Int): IntArray {
+    fun size(lo: Int, hi: Int) = ((hi - lo) * innerFraction).roundToInt().coerceAtLeast(1)
+    fun start(lo: Int, hi: Int, size: Int): Int {
+        val n = min(grid, size)
+        val meanOffset = (0 until n).sumOf { it * size / n } / n.toFloat()
+        // 缩略预览上的格子可能不足 1 像素（hi == lo），上界不能小于下界
+        return ((lo + hi - 1) / 2f - meanOffset).roundToInt().coerceIn(lo, maxOf(lo, hi - size))
+    }
+    val w = size(cell[0], cell[2]); val h = size(cell[1], cell[3])
+    val l = start(cell[0], cell[2], w); val t = start(cell[1], cell[3], h)
+    return intArrayOf(l, t, l + w, t + h)
 }
 
 data class TimerConfig(
