@@ -13,6 +13,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import xyz.chouxuewei.mobile_agent.core.AgentLog
 import xyz.chouxuewei.mobile_agent.core.ChatRuntime
 import xyz.chouxuewei.mobile_agent.core.ConversationStore
+import xyz.chouxuewei.mobile_agent.core.Message
 import xyz.chouxuewei.mobile_agent.core.MessageRole
 import xyz.chouxuewei.mobile_agent.core.TRIGGER_TITLE_PREFIX_EN
 import xyz.chouxuewei.mobile_agent.core.TRIGGER_TITLE_PREFIX_ZH
@@ -55,49 +56,46 @@ class TriggerManager(
 
     fun start() {
         scope.launch(Dispatchers.IO) {
-            repository.specs.collect { persisted ->
-                runCatching {
-                    writeGate.withLock { mutableSpecs.value = persisted }
-                    rescheduleAll(persisted)
-                }.onFailure { AgentLog.w("Triggers") { "重排失败：${it.message}" } }
+            repository.specs.collect {
+                runCatching { rescheduleAll() }
+                    .onFailure { AgentLog.w("Triggers") { "重排失败：${it.message}" } }
             }
         }
     }
 
-    /** 冷启动（开机/时间变化）也能工作：绕过收集器直接读一次持久化快照再排期。 */
-    suspend fun rescheduleAll() {
-        val persisted = repository.specs.first()
-        writeGate.withLock { mutableSpecs.value = persisted }
-        rescheduleAll(persisted)
-    }
-
-    private fun rescheduleAll(specs: List<TriggerSpec>) {
-        specs.forEach(::armOrCatchUp)
+    /**
+     * 冷启动（开机/时间变化）也能工作：直接读一次持久化快照再排期。
+     * 快照必须在锁内读取，否则等锁期间的新保存会被旧值覆盖。
+     */
+    suspend fun rescheduleAll() = writeGate.withLock {
+        mutableSpecs.value = repository.specs.first()
+        mutableSpecs.value.forEach { armOrCatchUp(it) }
     }
 
     /**
      * 排期决策：未来时刻进闹钟；已经到点/逾期的直接补跑——关机错过和新 interval 的首次执行
-     * 都不能被静默丢弃；无排期的取消闹钟。
+     * 都不能被静默丢弃；无排期的取消闹钟。调用方必须持有 writeGate，避免同一次到点被两处取走。
      */
-    private fun armOrCatchUp(spec: TriggerSpec) {
-        val next = engine.nextFireAt(spec)
-        when {
-            next == null -> scheduler.cancel(spec.id)
-            next <= System.currentTimeMillis() -> {
-                scheduler.cancel(spec.id)
-                fire(spec, localizedText("补跑", "catch-up"))
-            }
-            else -> scheduler.schedule(spec, next)
-        }
+    private fun armOrCatchUp(spec: TriggerSpec, cause: String = localizedText("补跑", "catch-up")) {
+        val now = System.currentTimeMillis()
+        val plan = planTrigger(spec, scheduler.armedAt(spec.id), engine.nextFireAt(spec, now), now)
+        // 先用下一班覆盖已到点的记录再执行：执行途中进程被杀也不会反复补跑同一次。
+        if (plan.nextAt != null) scheduler.schedule(spec, plan.nextAt) else scheduler.cancel(spec.id)
+        if (plan.due) fire(spec, cause)
     }
 
-    /** 闹钟到点；通知型触发器的闹钟永远不存在。冷启动先回填持久化快照再查，避免广播拉起进程时丢触发。 */
-    suspend fun onAlarm(triggerId: String) {
-        if (spec(triggerId) == null) rescheduleAll()
-        val spec = spec(triggerId) ?: return
-        fire(spec, localizedText("定时触发", "scheduled"))
-        // 无论本次执行与否，重复规则都要滚到下一次；一次性任务到此自然失效。
-        armOrCatchUp(spec)
+    /**
+     * 闹钟到点；通知型触发器的闹钟永远不存在。冷启动先回填持久化快照再查，避免广播拉起进程时丢触发。
+     * [recorded] 为 false 是升级前登记的闹钟，没有落盘记录，送达本身就是唯一凭据。
+     */
+    suspend fun onAlarm(triggerId: String, recorded: Boolean) {
+        writeGate.withLock {
+            if (spec(triggerId) == null) mutableSpecs.value = repository.specs.first()
+            val spec = spec(triggerId) ?: return
+            val cause = localizedText("定时触发", "scheduled")
+            if (!recorded) fire(spec, cause)
+            armOrCatchUp(spec, cause)
+        }
     }
 
     /** 通知监听器事件入口；标题与正文已经过裁剪和敏感过滤。 */
@@ -115,6 +113,8 @@ class TriggerManager(
         val updated = mutableSpecs.value.filterNot { it.id == saved.id } + saved
         repository.saveAll(updated)
         mutableSpecs.value = updated
+        // 旧定义登记的时刻随编辑作废，不能算作错过。
+        scheduler.cancel(saved.id)
         armOrCatchUp(saved)
         saved
     }
@@ -123,12 +123,13 @@ class TriggerManager(
         writeGate.withLock {
             repository.saveAll(mutableSpecs.value.filterNot { it.id == id })
             mutableSpecs.value = mutableSpecs.value.filterNot { it.id == id }
+            scheduler.cancel(id)
         }
-        scheduler.cancel(id)
     }
 
     override suspend fun setEnabled(id: String, enabled: Boolean) {
-        spec(id)?.let { upsert(it.copy(enabled = enabled)) }
+        // 用户重新开启已熔断的任务即视为确认重试；计数不清零的话它会显示为开启却永远不执行。
+        spec(id)?.let { upsert(it.copy(enabled = enabled, consecutiveFailures = if (enabled) 0 else it.consecutiveFailures)) }
     }
 
     /** 与定时触发相同的安全约束；跳过冷却但保留熔断与启用检查，返回结尾摘要。 */
@@ -150,13 +151,17 @@ class TriggerManager(
             true
         }
         return if (finished == true) {
-            val reply = conversations.messages(convId).lastOrNull { it.role == MessageRole.ASSISTANT }
-                ?.text?.take(500).orEmpty()
-            reply.ifBlank { localizedText("执行结束，但模型没有产出文本", "Run finished without model output") }
+            val reply = lastReply(convId)
+            reply?.error?.let { return localizedText("执行失败：$it", "Run failed: $it") }
+            reply?.text?.take(500).orEmpty()
+                .ifBlank { localizedText("执行结束，但模型没有产出文本", "Run finished without model output") }
         } else localizedText("执行超时已停止观察，任务可能仍在后台完成", "Timed out while watching; the task may still finish in the background")
     }
 
     override suspend fun spec(id: String): TriggerSpec? = mutableSpecs.value.firstOrNull { it.id == id }
+
+    private suspend fun lastReply(conversationId: String): Message? =
+        conversations.messages(conversationId).lastOrNull { it.role == MessageRole.ASSISTANT }
 
     private suspend fun ensureConversation(spec: TriggerSpec): String {
         val convId = spec.conversationId?.takeIf { conversations.conversation(it) != null }
@@ -176,11 +181,23 @@ class TriggerManager(
             return
         }
         engine.onFired(spec)
+        // 必须在返回前持有：广播一结束系统就可能休眠，等协程启动后再申请会让任务停在半路。
+        val wakeLock = runCatching {
+            appContext.getSystemService(android.os.PowerManager::class.java)
+                ?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "mobile_agent:trigger")
+                ?.apply { acquire(RUN_WATCH_TIMEOUT_MS + 30_000L) }
+        }.getOrNull()
         scope.launch(Dispatchers.IO) {
             try {
                 execute(spec, cause, event)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // 无人值守的后台任务；磁盘写满等落盘失败不能带崩整个应用。
+                AgentLog.e("Triggers", error) { "trigger_execute_failed id=${spec.id}" }
             } finally {
                 running.remove(spec.id)
+                wakeLock?.let { if (it.isHeld) it.release() }
             }
         }
     }
@@ -211,33 +228,22 @@ class TriggerManager(
             autoApproveWithinScope = true,
             gate = ScopeGate(scope, spec.name),
         )
-        val wakeLock = runCatching {
-            appContext.getSystemService(android.os.PowerManager::class.java)
-                ?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "mobile_agent:trigger")
-                ?.apply { acquire(RUN_WATCH_TIMEOUT_MS + 30_000L) }
-        }.getOrNull()
-        val result = try {
-            runCatching {
-                runtime().send(convId, prompt, emptyList(), policy = policy)
-                withTimeoutOrNull(RUN_WATCH_TIMEOUT_MS) {
-                    runtime().active.first { convId !in it }
-                } ?: run {
-                    // 卡死的执行（如意外进入等待人机的分支）主动停止，避免占位饿死后续触发。
-                    runtime().stop(convId)
-                    error(localizedText("等待执行结束超时", "Timed out waiting for the run to finish"))
-                }
+        val previousReplyId = lastReply(convId)?.id
+        val result = runCatching {
+            runtime().send(convId, prompt, emptyList(), policy = policy)
+            withTimeoutOrNull(RUN_WATCH_TIMEOUT_MS) {
+                runtime().active.first { convId !in it }
+            } ?: run {
+                // 卡死的执行（如意外进入等待人机的分支）主动停止，避免占位饿死后续触发。
+                runtime().stop(convId)
+                error(localizedText("等待执行结束超时", "Timed out waiting for the run to finish"))
             }
-        } finally {
-            wakeLock?.let { if (it.isHeld) it.release() }
         }
         result.exceptionOrNull()?.let { if (it is kotlinx.coroutines.CancellationException) throw it }
-        val reply = conversations.messages(convId).lastOrNull { it.role == MessageRole.ASSISTANT }?.text.orEmpty()
-        val succeeded = result.isSuccess && reply.isNotBlank()
-        val status = when {
-            result.isFailure -> "failed:" + (result.exceptionOrNull()?.message ?: "error").take(80)
-            reply.isBlank() -> "empty"
-            else -> "ok"
-        }
+        val reply = lastReply(convId)
+        val failure = result.exceptionOrNull()?.let { it.message ?: "error" } ?: runFailure(previousReplyId, reply)
+        val succeeded = failure == null
+        val status = failure?.let { "failed:" + it.take(80) } ?: "ok"
         val failures = if (succeeded) 0 else spec.consecutiveFailures + 1
         val broken = failures >= TriggerSpec.MAX_FAILURES_BEFORE_DISABLE
         // 只合并运行态字段——执行期间用户的启停/删除/编辑不能被旧快照覆盖。
@@ -252,20 +258,22 @@ class TriggerManager(
                     lastStatus = status,
                     consecutiveFailures = failures,
                     dailyFireDate = daily?.first ?: current.dailyFireDate,
-                    dailyFireCount = daily?.second ?: current.dailyFireCount,
+                    // 进程重启后内存计数从零开始，直接写回会抹掉当天已执行的次数、绕过每日上限。
+                    dailyFireCount = when {
+                        daily == null -> current.dailyFireCount
+                        daily.first == current.dailyFireDate -> maxOf(daily.second, current.dailyFireCount + 1)
+                        else -> daily.second
+                    },
                     enabled = current.enabled && !broken,
                 )
                 finalSpec = merged
                 mutableSpecs.value = mutableSpecs.value.filterNot { it.id == merged.id } + merged
                 repository.saveAll(mutableSpecs.value)
+                armOrCatchUp(merged)
             }
         }
         val shown = finalSpec ?: spec
-        // 执行期间被删除的任务不再补排闹钟；正常结束的滚动到下一班。
-        if (finalSpec != null) armOrCatchUp(shown) else scheduler.cancel(spec.id)
-        val summary = reply.ifBlank {
-            localizedText("模型没有产出文本，可能是调用失败或被中断", "No model output; the call may have failed or been interrupted")
-        }
+        val summary = failure ?: reply?.text.orEmpty()
         notifier.notify(shown, succeeded, summary.take(300))
         if (announceEnabled()) {
             runCatching {
