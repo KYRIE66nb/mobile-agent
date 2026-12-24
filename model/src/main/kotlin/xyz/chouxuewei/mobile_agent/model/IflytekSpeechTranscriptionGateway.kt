@@ -121,6 +121,11 @@ class IflytekSpeechTranscriptionGateway(
                         fail(message, error)
                     }
 
+                    // 服务端发起关闭时 OkHttp 只回调 onClosing；不回应握手就等不到 onClosed，协程会一直挂起。
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(1000, null)
+                    }
+
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         if (!finished.get()) fail(localizedText("科大讯飞语音连接提前关闭，请重试", "The iFLYTEK speech connection closed early. Please try again."))
                     }
