@@ -53,6 +53,11 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        if (isFinishing) SubstitutionTimerCoordinator.onAppClosed()
+        super.onDestroy()
+    }
+
     private fun receiveIntent(intent: Intent) {
         val app = application as PrototypeApplication
         if (intent.action == DeviceOperationOverlayService.ACTION_OPEN_CONVERSATION) {
