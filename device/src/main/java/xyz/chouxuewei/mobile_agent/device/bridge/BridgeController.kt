@@ -5,17 +5,14 @@ import android.graphics.Bitmap
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import xyz.chouxuewei.mobile_agent.core.AgentLog
 import xyz.chouxuewei.mobile_agent.core.DeviceGateway
-import xyz.chouxuewei.mobile_agent.core.DeviceResult
 import xyz.chouxuewei.mobile_agent.core.ExecutionMode
-import xyz.chouxuewei.mobile_agent.core.Screenshot
-import xyz.chouxuewei.mobile_agent.core.localizedText
 import xyz.chouxuewei.mobile_agent.device.accessibility.AgentAccessibilityService
 
 /**
@@ -66,6 +63,8 @@ class BridgeController(
         }
     } catch (error: BridgeProtocol.InvalidRequest) {
         Response(400, BridgeProtocol.errorJson("invalid_argument", error.message ?: "invalid request"))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (error: Exception) {
         AgentLog.e("Bridge", error) { "request_failed ${request.method} ${request.path}" }
         Response(500, BridgeProtocol.errorJson("failure", error.message ?: error.javaClass.simpleName))
@@ -101,14 +100,15 @@ class BridgeController(
                 })
         }
         if (status == 200) return Response(status, body)
-        if (status == 500 && body.optJSONObject("error")?.optString("message")?.contains("Another phone operation") == true) {
+        // 错误文案随系统语言变化，不能用来判断；会话是否已打开以本地记录为准。
+        if (status == 500 && openSessionId != null) {
             return Response(409, body.apply { body.optJSONObject("error")?.put("code", "session_busy") })
         }
         return Response(status, body)
     }
 
     private suspend fun closeSession(request: Request): Response {
-        val sessionId = request.body?.optString("session_id") ?: openSessionId
+        val sessionId = request.body?.optString("session_id")?.takeIf { it.isNotEmpty() } ?: openSessionId
             ?: return Response(410, BridgeProtocol.errorJson("session_expired", "no open session"))
         val (status, body) = BridgeProtocol.deviceResultToJson(gateway.closeSession(sessionId)) {
             openSessionId = null
@@ -177,10 +177,12 @@ class BridgeController(
         if (android.os.Build.VERSION.SDK_INT < 30) return null
         val bitmap = try {
             withContext(Dispatchers.Main.immediate) { service.captureDisplay(0) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
             AgentLog.d("Bridge") { "preview_frame_failed ${error.message}" }
             return null
-        } ?: return null
+        }
         return try {
             withContext(Dispatchers.Default) {
                 val scaled = if (bitmap.width > maxWidth) {
