@@ -58,11 +58,12 @@ object DocumentCodec {
         val paint = Paint().apply { textSize = 11f }
         val pageWidth = 595; val pageHeight = 842; val margin = 48f
         val lineHeight = 16f
-        val maxChars = (pageWidth - margin * 2).let { w -> (w / (paint.textSize * 0.55f)).toInt().coerceAtLeast(20) }
-        // 手工换行：每行过长时按字符数截断折行。
         val lines = content.split(Regex("\\r\\n|\\n")).flatMap { line ->
-            if (line.length <= maxChars) listOf(line)
-            else line.chunked(maxChars)
+            // 中文字宽约为拉丁字母的两倍，按字符数折行会让半行文字画到页面外。
+            // 每次只测量一小段：breakText 会测量传入的全部字符，超长单行会变成平方级耗时。
+            wrapLine(line) { start ->
+                paint.breakText(line, start, minOf(line.length, start + 512), true, pageWidth - margin * 2, null)
+            }
         }
         var page: PdfDocument.Page? = null
         var canvas: Canvas? = null
@@ -73,14 +74,30 @@ object DocumentCodec {
             canvas = page!!.canvas
             y = margin + lineHeight
         }
-        newPage()
-        for (line in lines) {
-            if (y > pageHeight - margin) newPage()
-            canvas!!.drawText(line, margin, y, paint)
-            y += lineHeight
+        try {
+            newPage()
+            for (line in lines) {
+                if (y > pageHeight - margin) newPage()
+                canvas!!.drawText(line, margin, y, paint)
+                y += lineHeight
+            }
+            page?.let { doc.finishPage(it) }
+            doc.writeTo(output)
+        } finally {
+            doc.close()
         }
-        page?.let { doc.finishPage(it) }
-        doc.writeTo(output)
-        doc.close()
     }
+}
+
+/** [fitCount] 返回从给定位置起一行能放下的字符数；放不下一个字符时也必须前进，否则不会结束。 */
+internal fun wrapLine(line: String, fitCount: (start: Int) -> Int): List<String> {
+    if (line.isEmpty()) return listOf(line)
+    val result = mutableListOf<String>()
+    var start = 0
+    while (start < line.length) {
+        val end = (start + fitCount(start).coerceAtLeast(1)).coerceAtMost(line.length)
+        result += line.substring(start, end)
+        start = end
+    }
+    return result
 }

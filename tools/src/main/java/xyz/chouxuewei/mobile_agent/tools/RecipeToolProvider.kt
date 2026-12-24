@@ -1,6 +1,7 @@
 package xyz.chouxuewei.mobile_agent.tools
 
 import xyz.chouxuewei.mobile_agent.core.localizedText
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -130,6 +131,8 @@ class RecipeToolProvider(private val controller: RecipeController) : ToolProvide
         val params = (args["params"] as? JsonObject)?.mapValues { it.value.jsonPrimitive.content }.orEmpty()
         val log = try {
             controller.runRecipe(recipeId, params)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
             val step = (error as? RecipeStepException)?.stepIndex
             error(localizedText(

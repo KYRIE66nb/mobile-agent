@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -68,6 +69,8 @@ class BridgeService : Service() {
         val bridgeServer = BridgeServer(bridgeController, tokenProvider = { settings.pairingToken() })
         controller = bridgeController
         server = bridgeServer
+        // 必须先进入前台再监听端口：端口被占用时若直接 stopSelf，系统会因为没有前台通知而让整个应用崩溃。
+        startForegroundWithNotification()
         try {
             bridgeServer.start(serviceScope)
         } catch (error: Exception) {
@@ -76,10 +79,10 @@ class BridgeService : Service() {
             AgentLog.e("Bridge", error) { "start_failed" }
             settings.enabled = false
             updateState()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
-        startForegroundWithNotification()
         updateState()
     }
 
@@ -175,7 +178,7 @@ class BridgeService : Service() {
         fun setEnabled(context: Context, enabled: Boolean) {
             val intent = Intent(context, BridgeService::class.java)
             if (enabled) {
-                context.startForegroundService(intent.setAction(ACTION_START))
+                ContextCompat.startForegroundService(context, intent.setAction(ACTION_START))
             } else {
                 context.startService(intent.setAction(ACTION_STOP))
             }
@@ -184,7 +187,9 @@ class BridgeService : Service() {
         /** App 进程启动时恢复上次开启状态（如系统回收过进程）。 */
         fun restoreIfEnabled(context: Context) {
             if (BridgeSettings(context).enabled) {
-                runCatching { context.startForegroundService(Intent(context, BridgeService::class.java).setAction(ACTION_START)) }
+                runCatching {
+                    ContextCompat.startForegroundService(context, Intent(context, BridgeService::class.java).setAction(ACTION_START))
+                }
             }
         }
     }

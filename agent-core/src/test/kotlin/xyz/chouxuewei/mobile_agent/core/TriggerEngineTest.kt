@@ -89,6 +89,13 @@ class TriggerEngineTest {
         assertNotNull(engine.canFire(scheduleSpec().copy(enabled = false)))
     }
 
+    @Test fun `a last run in the future does not block the trigger`() {
+        // 系统时间调快后又调回：按未来时间算会一直“冷却”到那个时刻。
+        val spec = scheduleSpec().copy(cooldownMinutes = 5, lastRunAt = nowMs + 86_400_000)
+        assertNull(engine.canFire(spec))
+        assertEquals(nowMs, engine.nextFireAt(spec.copy(kind = TriggerKind.INTERVAL, intervalMinutes = 30)))
+    }
+
     @Test fun `cooldown blocks refire`() {
         val spec = scheduleSpec().copy(cooldownMinutes = 5, lastRunAt = nowMs - 60_000)
         assertNotNull(engine.canFire(spec))

@@ -7,6 +7,7 @@
 package xyz.chouxuewei.mobile_agent.device.root
 
 import xyz.chouxuewei.mobile_agent.core.localizedText
+import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -20,6 +21,8 @@ internal object DisplayAdapter {
     const val HEIGHT = 1280
     const val DENSITY = 240
 
+    // 高位标志是系统隐藏常量，SDK 没有公开对应名称。
+    @SuppressLint("WrongConstant")
     fun create(context: Context, surface: Surface): VirtualDisplay {
         check(Build.VERSION.SDK_INT >= 34) { localizedText("系统原型需要 Android 14 或以上", "This system prototype requires Android 14 or later.") }
         var flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or

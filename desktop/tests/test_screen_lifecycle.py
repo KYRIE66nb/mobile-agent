@@ -28,6 +28,7 @@ class FakeBridgeState:
         self.active_streams = 0
         self.max_streams = 0
         self.lock = threading.Lock()
+        self.screen_request = None
 
 
 class FakeBridgeHandler(BaseHTTPRequestHandler):
@@ -64,6 +65,7 @@ class FakeBridgeHandler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True, "screen_paused": self.state.paused})
         if path != "/screen":
             return self.reply(404, {"ok": False})
+        self.state.screen_request = (self.path, self.headers.get("Authorization"))
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=screen")
         self.send_header("Connection", "close")
@@ -149,6 +151,13 @@ class ScreenLifecycleTests(unittest.TestCase):
         resumed = first.frame(after_seq=first_frame["seq"], timeout=2)
         self.assertGreater(resumed["seq"], first_frame["seq"])
         self.assertIn("jpeg_base64", resumed)
+
+    def test_stream_sends_the_token_in_a_header_and_never_in_the_url(self):
+        hub = self.hub()
+        self.addCleanup(hub.stop)
+        hub.start()
+        self.assertIn("jpeg_base64", hub.frame(timeout=2))
+        self.assertEqual(self.state.screen_request, ("/screen", f"Bearer {TOKEN}"))
 
     def test_status_failure_never_delivers_cached_frame(self):
         hub = self.hub()

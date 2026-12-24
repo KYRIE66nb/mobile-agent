@@ -6,12 +6,14 @@ import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.view.KeyEvent
 import android.view.Surface
 import com.topjohnwu.superuser.ipc.RootService
 import java.io.File
+import java.io.OutputStream
 import xyz.chouxuewei.mobile_agent.core.AgentLog
 import xyz.chouxuewei.mobile_agent.device.accessibility.AgentAccessibilityService
 
@@ -119,9 +121,9 @@ class RootDeviceService : RootService() {
             requireCoordinates(displayId, x1 to y1, x2 to y2)
             require(durationMs in 0..2000) { localizedText("手势时长超出限制", "Gesture duration exceeds the limit.") }
             if (durationMs == 0) {
-                DeviceCommands.run("/system/bin/input", "-d", displayId.toString(), "tap", x1.toString(), y1.toString())
+                input(displayId, "tap", x1.toString(), y1.toString())
             } else {
-                DeviceCommands.run("/system/bin/input", "-d", displayId.toString(), "swipe",
+                input(displayId, "swipe",
                     x1.toString(), y1.toString(), x2.toString(), y2.toString(), durationMs.toString())
             }
             Unit
@@ -130,17 +132,22 @@ class RootDeviceService : RootService() {
         override fun pressKey(displayId: Int, keyCode: Int) = call {
             requireDisplay(displayId)
             require(keyCode in SUPPORTED_KEYS) { localizedText("不支持的系统按键", "Unsupported system key.") }
-            DeviceCommands.run("/system/bin/input", "-d", displayId.toString(), "keyevent", keyCode.toString())
+            input(displayId, "keyevent", keyCode.toString())
             Unit
         }
 
         override fun captureMain(): ParcelFileDescriptor = call {
             val pipe = ParcelFileDescriptor.createPipe()
             Thread({
-                ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { output ->
-                    val process = ProcessBuilder("/system/bin/screencap", "-p").redirectErrorStream(false).start()
-                    process.inputStream.use { it.copyTo(output) }
-                    check(process.waitFor() == 0) { localizedText("主屏截图失败", "Main-screen screenshot failed.") }
+                // 调用方可能中途取消并关闭读端；线程里未捕获的异常会结束整个 Root 进程，连带虚拟屏一起消失。
+                // 截图不完整时读端会解码失败，由调用方报告错误。
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { output ->
+                        // PNG 压缩一整屏通常要几百毫秒，优先传原始像素；HDR 等格式再交给 screencap 自己转换。
+                        if (!screencap(output, raw = true)) screencap(output, raw = false)
+                    }
+                } catch (error: Exception) {
+                    AgentLog.w("Root", error) { "main_capture_failed" }
                 }
             }, "main-display-capture").apply { isDaemon = true; start() }
             pipe[0]
@@ -163,6 +170,30 @@ class RootDeviceService : RootService() {
         }
     }
 
+    /** 返回 false 表示像素格式不能直接使用，此时还没有向 output 写入任何内容。 */
+    private fun screencap(output: OutputStream, raw: Boolean): Boolean {
+        val command = if (raw) arrayOf("/system/bin/screencap") else arrayOf("/system/bin/screencap", "-p")
+        val process = ProcessBuilder(*command).start()
+        try {
+            process.inputStream.use { input ->
+                if (raw) {
+                    val header = RawScreencap.readHeader(input)
+                    if (header == null || !RawScreencap.isSupported(header)) return false
+                    output.write(header)
+                }
+                input.copyTo(output, 64 * 1024)
+            }
+            check(process.waitFor() == 0) { localizedText("主屏截图失败", "Main-screen screenshot failed.") }
+            return true
+        } finally {
+            process.destroy()
+        }
+    }
+
+    private fun input(displayId: Int, vararg action: String) {
+        DeviceCommands.run(*DeviceCommands.inputCommand(Build.VERSION.SDK_INT, displayId, *action))
+    }
+
     private fun cacheDirs(packageName: String) = listOf(
         "/data/data/$packageName/cache",
         "/data/data/$packageName/code_cache",
@@ -177,13 +208,11 @@ class RootDeviceService : RootService() {
     private fun launchOnDisplay(displayId: Int, label: String, packageName: String, component: String): String {
         requireDisplay(displayId)
         val before = DeviceCommands.packageDisplays(
-            DeviceCommands.run("/system/bin/dumpsys", "activity", "activities"), packageName
+            DeviceCommands.run("/system/bin/dumpsys", "activity", "activities", checkOutput = false), packageName
         )
         check(before.all { it == displayId }) { localizedText("${label}在其他显示中有任务，请先手动关闭该任务", "${label} has a task on another display. Close that task manually first.") }
-        val result = DeviceCommands.run(
-            "/system/bin/am", "start", "-W", "--display", displayId.toString(), "-n", component
-        )
-        val windows = DeviceCommands.run("/system/bin/dumpsys", "window", "displays")
+        val result = DeviceCommands.run(*DeviceCommands.startCommand(Build.VERSION.SDK_INT, displayId, component))
+        val windows = DeviceCommands.run("/system/bin/dumpsys", "window", "displays", checkOutput = false)
         val after = DeviceCommands.packageWindowDisplays(windows, packageName)
         check(after == setOf(displayId)) { localizedText("${label}未留在目标会话显示，停止后续操作", "${label} did not remain on the target session display; stopping further actions.") }
         return result.take(600)
@@ -211,6 +240,8 @@ class RootDeviceService : RootService() {
             KeyEvent.KEYCODE_DPAD_DOWN,
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_DOWN,
         )
     }
 

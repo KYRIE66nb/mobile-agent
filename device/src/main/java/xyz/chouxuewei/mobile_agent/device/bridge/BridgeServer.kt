@@ -1,20 +1,21 @@
 package xyz.chouxuewei.mobile_agent.device.bridge
 
-import xyz.chouxuewei.mobile_agent.core.localizedText
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.FilterInputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import xyz.chouxuewei.mobile_agent.core.AgentLog
 
@@ -40,22 +41,35 @@ class BridgeServer(
         val socket = ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"))
         serverSocket = socket
         listening = true
-        acceptJob = scope.launch(Dispatchers.IO) {
+        // 每个连接都会阻塞一个线程等待输入；独立额度避免空闲连接占满全应用共用的 IO 线程。
+        val dispatcher = Dispatchers.IO.limitedParallelism(MAX_CONNECTIONS + 1)
+        acceptJob = scope.launch(dispatcher) {
             AgentLog.i("Bridge") { "listening port=$port" }
             while (isActive) {
                 val client = try {
                     socket.accept()
                 } catch (error: SocketException) {
-                    if (isActive) AgentLog.w("Bridge", error) { "accept_failed" }
-                    break
+                    if (!isActive || socket.isClosed) break
+                    // 描述符临时耗尽等情况会自行恢复；直接退出会让桥停止响应却仍显示为已开启。
+                    AgentLog.w("Bridge", error) { "accept_failed" }
+                    delay(ACCEPT_RETRY_DELAY_MS)
+                    continue
+                }
+                if (connections.size >= MAX_CONNECTIONS) {
+                    runCatching {
+                        client.use {
+                            writeResponse(BufferedOutputStream(it.getOutputStream()), 503,
+                                BridgeProtocol.errorJson("too_many_connections", "too many open connections"), close = true)
+                        }
+                    }
+                    continue
                 }
                 connections += client
-                launch(Dispatchers.IO) {
+                launch(dispatcher) {
                     try {
-                        client.soTimeout = IDLE_TIMEOUT_MS
                         serve(client)
                     } catch (error: Exception) {
-                        if (error !is SocketException && error !is SocketTimeoutException) {
+                        if (error !is IOException) {
                             AgentLog.d("Bridge") { "connection_error ${error.message}" }
                         }
                     } finally {
@@ -81,75 +95,80 @@ class BridgeServer(
     }
 
     private suspend fun serve(socket: Socket) {
-        val input = BufferedInputStream(socket.getInputStream())
+        val source = DeadlineInputStream(socket)
+        val reader = HttpReader(BufferedInputStream(source))
         val output = BufferedOutputStream(socket.getOutputStream())
-        while (true) {
-            val requestLine = readLine(input) ?: return
-            if (requestLine.isBlank()) continue
-            val parts = requestLine.split(' ')
-            if (parts.size != 3 || !parts[2].startsWith("HTTP/1.")) {
-                writeResponse(output, 400, BridgeProtocol.errorJson("bad_request", "malformed request line"))
-                return
-            }
-            val headers = mutableMapOf<String, String>()
+        // 首次鉴权前只给很短的时间：本机任意应用都能连上来占名额，不能让它们挤掉桌面端。
+        var idleTimeoutMs = FIRST_REQUEST_TIMEOUT_MS
+        try {
             while (true) {
-                val line = readLine(input) ?: return
-                if (line.isEmpty()) break
-                val colon = line.indexOf(':')
-                if (colon > 0) headers[line.substring(0, colon).trim().lowercase()] =
-                    line.substring(colon + 1).trim()
-            }
-            val length = headers["content-length"]?.toIntOrNull() ?: 0
-            if (length > MAX_BODY_BYTES) {
-                writeResponse(output, 413, BridgeProtocol.errorJson("payload_too_large", "body exceeds 1MB"))
-                return
-            }
-            val body = if (length > 0) {
-                val bytes = ByteArray(length)
-                var offset = 0
-                while (offset < length) {
-                    val read = input.read(bytes, offset, length - offset)
-                    if (read < 0) return
-                    offset += read
+                source.expectWithin(idleTimeoutMs)
+                val head = reader.readHead() ?: return
+                source.expectWithin(BODY_TIMEOUT_MS)
+                if (!isAuthorized(head)) {
+                    reader.discardBody(head.contentLength)
+                    writeResponse(output, 401, BridgeProtocol.errorJson("unauthorized", "missing or invalid bearer token"), close = true)
+                    return
                 }
-                runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
-                    ?: run {
-                        writeResponse(output, 400, BridgeProtocol.errorJson("invalid_json", "body is not a JSON object"))
-                        return
+                idleTimeoutMs = IDLE_TIMEOUT_MS
+                val body = if (head.contentLength > 0) {
+                    runCatching { JSONObject(String(reader.readBody(head.contentLength), Charsets.UTF_8)) }.getOrElse { error ->
+                        if (error is IOException) throw error
+                        throw HttpRejection(400, "invalid_json", "body is not a JSON object")
                     }
-            } else null
+                } else null
 
-            val method = parts[0].uppercase()
-            val path = parts[1].substringBefore('?')
-            val query = parts[1].substringAfter('?', "")
-            // 预览页 <img> 无法加 Authorization 头：仅 GET /screen 接受 ?token= 等价凭据。
-            val queryToken = query.split('&').firstOrNull { it.startsWith("token=") }
-                ?.removePrefix("token=")?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-            val authorized = headers["authorization"] == "Bearer ${tokenProvider()}"
-                || (method == "GET" && path == "/screen" && queryToken == tokenProvider())
-            if (!authorized) {
-                writeResponse(output, 401, BridgeProtocol.errorJson("unauthorized", "missing or invalid bearer token"))
-                if (headers["connection"]?.lowercase() == "keep-alive") continue else return
+                if (head.method == "GET" && head.path == "/screen") {
+                    streamScreen(socket, output)
+                    return
+                } else {
+                    val response = controller.handle(BridgeController.Request(head.method, head.path, body))
+                    writeResponse(output, response.status, response.body)
+                }
+                if (!head.keepAlive) return
             }
-
-            if (method == "OPTIONS") {
-                writeResponse(output, 200, JSONObject().put("ok", true))
-                continue
-            }
-            if (method == "GET" && path == "/screen") {
-                socket.soTimeout = 0
-                streamScreen(output)
-                return
-            }
-
-            val response = controller.handle(BridgeController.Request(method, path, body))
-            writeResponse(output, response.status, response.body)
-            if (headers["connection"]?.lowercase() != "keep-alive" && parts[2] == "HTTP/1.0") return
+        } catch (rejected: HttpRejection) {
+            writeResponse(output, rejected.status, BridgeProtocol.errorJson(rejected.code, rejected.message.orEmpty()), close = true)
         }
     }
 
-    /** MJPEG 流：客户端断开（写失败）或桥停止时返回。预览暂停期间不产帧，连接保持。 */
-    private suspend fun streamScreen(output: BufferedOutputStream) {
+    private fun isAuthorized(head: HttpHead): Boolean {
+        val token = tokenProvider()
+        return matches(head.authorization, "Bearer $token") ||
+            // 已安装的旧版桌面端（0.2.0 及更早）把凭据放在画面流的网址里，仅 GET /screen 继续兼容。
+            (head.method == "GET" && head.path == "/screen" && matches(head.queryParameter("token"), token))
+    }
+
+    /** 本机任意应用都能连上端口反复尝试；比较耗时不能泄露已经猜对的前缀。 */
+    private fun matches(candidate: String?, expected: String): Boolean =
+        candidate != null && MessageDigest.isEqual(candidate.toByteArray(), expected.toByteArray())
+
+    /** soTimeout 只限制单次读取；逐字节慢发的客户端能一直占住连接，因此按整段请求计时。 */
+    private class DeadlineInputStream(private val socket: Socket) : FilterInputStream(socket.getInputStream()) {
+        private var deadline = 0L
+
+        fun expectWithin(timeoutMs: Int) {
+            deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val remaining = (deadline - System.nanoTime()) / 1_000_000L
+            if (remaining <= 0) throw SocketTimeoutException()
+            socket.soTimeout = remaining.toInt()
+            return super.read(buffer, offset, length)
+        }
+    }
+
+    /** 流式阶段客户端不再发送数据，读到末尾即已离开。 */
+    private fun peerClosed(socket: Socket): Boolean = try {
+        socket.soTimeout = 1
+        socket.getInputStream().read() < 0
+    } catch (_: SocketTimeoutException) {
+        false
+    }
+
+    /** MJPEG 流：客户端断开或桥停止时返回。预览暂停期间不产帧，连接保持。 */
+    private suspend fun streamScreen(socket: Socket, output: BufferedOutputStream) {
         try {
             val header = ("HTTP/1.1 200 OK\r\n" +
                 "Content-Type: multipart/x-mixed-replace; boundary=$BOUNDARY\r\n" +
@@ -163,46 +182,41 @@ class BridgeServer(
                     output.write(frame)
                     output.write("\r\n".toByteArray(Charsets.UTF_8))
                     output.flush()
+                } else if (peerClosed(socket)) {
+                    // 不出帧就没有写失败可以暴露断开；桌面端会不断重连，漏掉的连接很快占满名额。
+                    return
                 }
                 // 暂停、限频或服务断开时本帧跳过；连接保持，不发明文注释避免污染严格解析器。
                 delay(FRAME_INTERVAL_MS)
             }
         } catch (_: Exception) {
-            // 客户端断开或桥停止：写失败即结束流。
+            // 客户端断开或桥停止：读写失败即结束流。
         }
     }
 
-    private fun writeResponse(output: BufferedOutputStream, status: Int, body: JSONObject) {
+    private fun writeResponse(output: BufferedOutputStream, status: Int, body: JSONObject, close: Boolean = false) {
         val payload = body.toString().toByteArray(Charsets.UTF_8)
         val reason = when (status) {
             200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"; 404 -> "Not Found"
             409 -> "Conflict"; 410 -> "Gone"; 413 -> "Payload Too Large"
-            500 -> "Internal Server Error"; 501 -> "Not Implemented"; else -> "OK"
+            431 -> "Request Header Fields Too Large"
+            500 -> "Internal Server Error"; 501 -> "Not Implemented"; 503 -> "Service Unavailable"; else -> "OK"
         }
         output.write(("HTTP/1.1 $status $reason\r\n" +
             "Content-Type: application/json; charset=utf-8\r\n" +
-            "Access-Control-Allow-Origin: *\r\n" +
-            "Access-Control-Allow-Headers: Authorization, Content-Type\r\n" +
+            (if (close) "Connection: close\r\n" else "") +
             "Content-Length: ${payload.size}\r\n\r\n").toByteArray(Charsets.UTF_8))
         output.write(payload)
         output.flush()
     }
 
-    private fun readLine(input: BufferedInputStream): String? {
-        val builder = StringBuilder()
-        while (builder.length < MAX_LINE_BYTES) {
-            val value = input.read()
-            if (value < 0) return if (builder.isEmpty()) null else builder.toString()
-            if (value == '\n'.code) break
-            if (value != '\r'.code) builder.append(value.toChar())
-        }
-        return builder.toString()
-    }
-
     companion object {
+        private const val FIRST_REQUEST_TIMEOUT_MS = 5_000
         private const val IDLE_TIMEOUT_MS = 30_000
-        private const val MAX_BODY_BYTES = 1_048_576
-        private const val MAX_LINE_BYTES = 8_192
+        private const val BODY_TIMEOUT_MS = 10_000
+        private const val ACCEPT_RETRY_DELAY_MS = 200L
+        // 桌面端常驻一条控制连接和一条画面流，其余留给重连与预览页。
+        private const val MAX_CONNECTIONS = 16
         private const val BOUNDARY = "mobileagent"
         private const val FRAME_INTERVAL_MS = 400L
         private const val PREVIEW_JPEG_QUALITY = 70
