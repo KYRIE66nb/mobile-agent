@@ -1,12 +1,14 @@
 package xyz.chouxuewei.mobile_agent.core
 
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 
 internal class MemoryConversationStore : ConversationStore {
-    val history = mutableListOf<Message>()
-    val runs = mutableListOf<Run>()
+    // 测试线程会在运行时写入的同时轮询这些列表，普通 ArrayList 会偶发 ConcurrentModificationException。
+    val history = CopyOnWriteArrayList<Message>()
+    val runs = CopyOnWriteArrayList<Run>()
     var saved: ContextSnapshot? = null
     var rejectPublication = false
     var conversation = Conversation("c", createdAt=1)

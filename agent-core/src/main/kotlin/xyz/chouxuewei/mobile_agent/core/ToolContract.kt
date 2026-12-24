@@ -2,6 +2,8 @@ package xyz.chouxuewei.mobile_agent.core
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** 用户按能力组选择授权方式；默认启用，并在每次实际调用前请求批准。 */
 enum class ToolPermissionMode { REQUEST_APPROVAL, FULL_ACCESS }
@@ -121,6 +123,12 @@ data class ToolResult(
     val ephemeral: JsonObject? = null,
 )
 
+/** 错误文案可能包含模型给出的工具名、路径或引号，必须经序列化器转义才能保证模型收到合法 JSON。 */
+internal fun toolErrorJson(message: String, reason: String? = null): String = buildJsonObject {
+    put("error", message)
+    reason?.let { put("reason", it) }
+}.toString()
+
 interface ToolProvider {
     val id: String
     val title: String
@@ -186,9 +194,8 @@ class ToolRegistry(providers: List<ToolProvider>) {
 
     suspend fun execute(call: RequestedToolCall, context: ToolExecutionContext): ToolResult {
         val provider = providersByTool[call.toolId] ?: run {
-            val error = localizedText("未知工具", "Unknown tool")
             return ToolResult(
-                "{\"error\":\"$error\"}",
+                toolErrorJson(localizedText("未知工具", "Unknown tool")),
                 localizedText("未知工具 ${call.toolId}", "Unknown tool ${call.toolId}"),
                 true,
             )
@@ -196,7 +203,7 @@ class ToolRegistry(providers: List<ToolProvider>) {
         val availability = provider.availability()
         if (!availability.state.isUsable()) {
             return ToolResult(
-                "{\"error\":\"${availability.detail.ifBlank { availability.state.name }}\"}",
+                toolErrorJson(availability.detail.ifBlank { availability.state.name }),
                 availability.detail.ifBlank { localizedText("工具当前不可用", "Tool currently unavailable") },
                 true,
             )
