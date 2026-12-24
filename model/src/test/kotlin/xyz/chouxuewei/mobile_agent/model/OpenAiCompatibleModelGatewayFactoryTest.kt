@@ -1,8 +1,10 @@
 package xyz.chouxuewei.mobile_agent.model
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -81,5 +83,14 @@ class OpenAiCompatibleModelGatewayFactoryTest {
         assertTrue(body.contains("data:image/png;base64,AQID"))
         assertTrue(body.contains("bounds=[10,20][110,70]"))
         assertTrue(body.contains("Android 版本"))
+    }
+
+    /** OkHttp 只会记录回调里抛出的异常；不交还给协程，设置页就会永远停在“正在连接”。 */
+    @Test
+    fun probeReportsAConnectionLostWhileReadingTheBody() = runBlocking {
+        server.enqueue(MockResponse().setBody("x".repeat(64_000)).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+        val config = ModelConfig(server.url("/v1").toString(), "local", "test-key")
+        val result = withTimeout(5_000) { OpenAiCompatibleModelGatewayFactory().probe(config, null) }
+        assertTrue(result.toString(), result is ModelProbeResult.Failed)
     }
 }
