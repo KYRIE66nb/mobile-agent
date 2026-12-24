@@ -7,6 +7,9 @@ import org.junit.Test
 private fun solid(r: Int, g: Int, b: Int): IntArray =
     IntArray(16) { (0xFF shl 24) or (r shl 16) or (g shl 8) or b }
 
+/** 实录熄灭豆槽的中位色 (25,47,90)；此前用的 (20,20,26) 是凭空的近黑色，真实豆槽 max 通道 ≥ 60。 */
+private const val EMPTY_SLOT = 0xFF192F5A.toInt()
+
 // 爆闪/遮挡夹具：全部颜色都落在点亮盒与熄灭盒之外（棕/绿杂色）
 private fun noisy(): IntArray = IntArray(16) { i ->
     if (i % 2 == 0) (0xFF shl 24) or 0x963C50 else (0xFF shl 24) or 0x3C963C
@@ -46,8 +49,38 @@ class SubstitutionCoreTest {
 
     @Test
     fun `empty slot classified EMPTY`() {
-        val r = DotClassifier().classify(solid(20, 20, 26), TimerSide.SELF)
+        val r = DotClassifier().classify(solid(25, 47, 90), TimerSide.SELF)
         assertEquals(DotState.EMPTY, r.state)
+    }
+
+    @Test
+    fun `dark scenery without navy tint is not an empty slot`() {
+        // 转场/大招暗幕的黑灰、暗褐：深但不偏蓝，不得读成"整排全灭"
+        for ((r, g, b) in listOf(Triple(20, 20, 26), Triple(30, 28, 25), Triple(45, 45, 50), Triple(70, 50, 40))) {
+            assertEquals("($r,$g,$b)", DotState.UNKNOWN, DotClassifier().classify(solid(r, g, b), TimerSide.SELF).state)
+        }
+    }
+
+    @Test
+    fun `fade to a dark scene with one bead left starts no timer`() {
+        // 局末常态：我方 0 豆、敌方剩 1 豆。暗场若读成全灭即敌方 1→0，且对侧早已是 0、
+        // 双侧同塌规则救不了——必须在分类层就判不可读
+        val classifier = DotClassifier()
+        fun row(vararg px: IntArray) = px.map { classifier.classify(it, TimerSide.ENEMY).state }
+        val slot = solid(25, 47, 90); val lit = solid(120, 220, 245); val dark = solid(20, 20, 26)
+        val eng = SubstitutionEngine(TimerConfig(), clock = { 0L })
+        val events = (0L..2_000L step 100).flatMap { t ->
+            if (t < 1_000) eng.onCells(row(slot, slot, slot, slot), row(slot, slot, slot, lit), t).events
+            else eng.onCells(row(dark, dark, dark, dark), row(dark, dark, dark, dark), t).events
+        }
+        assertTrue(events.none { it is TimerEvent.SubstitutionStarted })
+    }
+
+    @Test
+    fun `orange lower half of a full gold bead counts as lit`() {
+        // 实录金豆自上而下由黄 (255,240,20) 渐变到橙 (250,146,5)
+        assertEquals(DotState.LIT, DotClassifier().classify(solid(255, 240, 20), TimerSide.SELF).state)
+        assertEquals(DotState.LIT, DotClassifier().classify(solid(250, 146, 5), TimerSide.SELF).state)
     }
 
     @Test
@@ -61,7 +94,7 @@ class SubstitutionCoreTest {
     @Test
     fun `lit bead mixed with dark surround still LIT by pixel ratio`() {
         // 30/49 亮豆像素（金）+ 19 暗背景：亮占比占优仍判 LIT——均值池化会稀释失败
-        val pixels = IntArray(49) { i -> if (i < 30) 0xFFF0AA32.toInt() else 0xFF14141A.toInt() }
+        val pixels = IntArray(49) { i -> if (i < 30) 0xFFF0AA32.toInt() else EMPTY_SLOT }
         val r = DotClassifier().classify(pixels, TimerSide.SELF)
         assertEquals(DotState.LIT, r.state)
     }
@@ -70,7 +103,7 @@ class SubstitutionCoreTest {
     fun `dim-dominant borderline cell classified EMPTY not LIT`() {
         // 真机回归：lit 0.12/dim 0.47 的边界豆曾先撞亮阈值被误判 LIT，
         // 导致豆数 3↔2 狂抖——必须 dim 占优才 EMPTY，亮暗须分胜负
-        val pixels = IntArray(49) { i -> if (i < 6) 0xFFF0AA32.toInt() else 0xFF14141A.toInt() }
+        val pixels = IntArray(49) { i -> if (i < 6) 0xFFF0AA32.toInt() else EMPTY_SLOT }
         val r = DotClassifier().classify(pixels, TimerSide.SELF)
         assertEquals(DotState.EMPTY, r.state)
     }
@@ -78,7 +111,7 @@ class SubstitutionCoreTest {
     @Test
     fun `red orange effects and skin tones never count as lit`() {
         // 受击火花/红橙血条（G 低）与肤色（B 高）曾落进过宽的金色盒被当亮豆
-        for ((r, g, b) in listOf(Triple(255, 30, 10), Triple(255, 120, 30), Triple(230, 180, 150), Triple(255, 200, 190))) {
+        for ((r, g, b) in listOf(Triple(255, 30, 10), Triple(255, 85, 20), Triple(255, 120, 30), Triple(230, 180, 150), Triple(255, 200, 190))) {
             val res = DotClassifier().classify(solid(r, g, b), TimerSide.SELF)
             assertEquals("($r,$g,$b)", DotState.UNKNOWN, res.state)
             assertEquals("($r,$g,$b)", 0f, res.litRatio, 0.0001f)
@@ -91,7 +124,7 @@ class SubstitutionCoreTest {
         val core = diamondIndices(7)
         val pixels = IntArray(49) { 0xFF963C50.toInt() } // 填充色落在亮/暗盒之外
         core.take(10).forEach { pixels[it] = 0xFFF0AA32.toInt() }
-        core.drop(10).take(9).forEach { pixels[it] = 0xFF14141A.toInt() }
+        core.drop(10).take(9).forEach { pixels[it] = EMPTY_SLOT }
         assertEquals(DotState.UNKNOWN, DotClassifier().classify(pixels, TimerSide.SELF).state)
     }
 
@@ -99,10 +132,10 @@ class SubstitutionCoreTest {
     fun `grid corners outside the diamond core do not vote`() {
         // 亮色只在四角（豆间隙/背景）、核心全暗 → EMPTY，不能被角上的亮色拉成 LIT
         val core = diamondIndices(7).toSet()
-        val cornerLit = IntArray(49) { if (it in core) 0xFF14141A.toInt() else 0xFFF0AA32.toInt() }
+        val cornerLit = IntArray(49) { if (it in core) EMPTY_SLOT else 0xFFF0AA32.toInt() }
         assertEquals(DotState.EMPTY, DotClassifier().classify(cornerLit, TimerSide.SELF).state)
         // 反过来：核心亮、四角暗 → LIT
-        val coreLit = IntArray(49) { if (it in core) 0xFFF0AA32.toInt() else 0xFF14141A.toInt() }
+        val coreLit = IntArray(49) { if (it in core) 0xFFF0AA32.toInt() else EMPTY_SLOT }
         assertEquals(DotState.LIT, DotClassifier().classify(coreLit, TimerSide.SELF).state)
     }
 
@@ -148,6 +181,45 @@ class SubstitutionCoreTest {
         val self = layout.dotCells(TimerSide.SELF, 1000, 1000)
         val enemy = layout.dotCells(TimerSide.ENEMY, 1000, 1000)
         assertTrue(self[0][0] < enemy[0][0])
+    }
+
+    @Test
+    fun `cell sampling is centred on the cell`() {
+        // 复刻 FrameAccess.sample 的取点公式：采样像素的重心须落在格心 ±0.5px 内（原实现恒偏左上，30px 宽的格偏 1.2–1.8px）
+        fun centroid(from: Int, size: Int): Double {
+            val n = minOf(7, size)
+            return (0 until n).sumOf { from + it * size / n } / n.toDouble() + 0.5
+        }
+        for (w in 8..64) for (inner in listOf(0.4f, 0.6f)) {
+            val (l, t, r, b) = cellSampleRect(intArrayOf(100, 40, 100 + w, 40 + 2 * w), inner, 7)
+            assertEquals("w=$w inner=$inner", 100 + w / 2.0, centroid(l, r - l), 0.501)
+            assertEquals("h=${2 * w} inner=$inner", 40.0 + w, centroid(t, b - t), 0.501)
+        }
+    }
+
+    @Test
+    fun `cell sampling never leaves the cell`() {
+        for (w in 1..12) {
+            val (l, t, r, b) = cellSampleRect(intArrayOf(100, 40, 100 + w, 40 + w), 1f, 7)
+            assertEquals(listOf(100, 40, 100 + w, 40 + w), listOf(l, t, r, b))
+        }
+    }
+
+    @Test
+    fun `calibration sliders always produce a usable rectangle`() {
+        val rect = NormalizedRect(0.03f, 0.13f, 0.22f, 0.20f)
+        for (v in listOf(0f, 0.2f, 0.5f, 0.99f, 1f)) {
+            for (r in listOf(rect.adjusted(left = v), rect.adjusted(top = v))) {
+                assertEquals(rect.right - rect.left, r.right - r.left, 1e-5f)   // 移动不改大小
+                assertEquals(rect.bottom - rect.top, r.bottom - r.top, 1e-5f)
+            }
+            for (r in listOf(rect.adjusted(width = v), rect.adjusted(height = v))) {
+                TimerLayout(selfDots = r).dotCells(TimerSide.SELF, 480, 216).forEach { cell ->
+                    val (l, t, rr, b) = cellSampleRect(cell, 0.6f, 7)
+                    assertTrue(l < rr && t < b && l < 480 && t < 216)
+                }
+            }
+        }
     }
 
     // ---- HUD 门控 ----
