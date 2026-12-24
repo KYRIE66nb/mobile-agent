@@ -14,7 +14,7 @@ import xyz.chouxuewei.mobile_agent.core.ModelProbeResult
 import xyz.chouxuewei.mobile_agent.core.Observation
 import xyz.chouxuewei.mobile_agent.core.Screenshot
 import xyz.chouxuewei.mobile_agent.core.Viewport
-import xyz.chouxuewei.mobile_agent.prototype.PrototypeApplication
+import xyz.chouxuewei.mobile_agent.model.OpenAiCompatibleModelGatewayFactory
 
 /** 真机经局域网访问模型，发送真实主屏截图，但不会执行模型返回的动作。 */
 @RunWith(AndroidJUnit4::class)
@@ -22,8 +22,6 @@ class LocalModelConnectionTest {
     @Test
     fun phoneSendsRealScreenshotAndReceivesValidDecision() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val app = instrumentation.targetContext.applicationContext
-            as PrototypeApplication
         val bitmap = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
         val bytes = ByteArrayOutputStream().use { output ->
             assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
@@ -42,7 +40,7 @@ class LocalModelConnectionTest {
         )
 
         val result = withTimeout(180_000) {
-            app.modelGatewayFactory.probe(
+            OpenAiCompatibleModelGatewayFactory().probe(
                 ModelConfig(BuildConfig.MODEL_BASE_URL, BuildConfig.MODEL_NAME, BuildConfig.MODEL_API_KEY),
                 observation,
             )
