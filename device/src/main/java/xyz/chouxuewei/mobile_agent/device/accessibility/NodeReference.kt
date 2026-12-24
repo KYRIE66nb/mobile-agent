@@ -35,8 +35,9 @@ internal object NodeReference {
             }
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
-        val hex = buildString(32) {
-            for (index in 0 until 16) {
+        // 引用会随每个节点写进模型上下文；48 位足够区分同屏最多 2000 个节点，重复时执行层也会拒绝。
+        val hex = buildString(12) {
+            for (index in 0 until 6) {
                 val value = digest[index].toInt() and 0xff
                 append(HEX[value ushr 4])
                 append(HEX[value and 0x0f])
