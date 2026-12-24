@@ -5,6 +5,7 @@ import android.hardware.display.DisplayManager
 import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import java.util.concurrent.atomic.AtomicBoolean
@@ -16,6 +17,7 @@ import xyz.chouxuewei.mobile_agent.device.capture.FrameAccess
  * 契约：onFrame 回调在采集线程同步执行，回调内通过 [FrameAccess.sample] 读取
  * ROI 像素；回调返回后 Image 立即关闭——帧所有权不跨线程。
  * 调用方负责：先注册 MediaProjection stop 回调、持有 FGS 存活。
+ * start/restart/resize/stop 由同一线程调用；start 返回后 reader/display 只归采集线程读写。
  */
 class ProjectionCapture {
 
@@ -28,9 +30,6 @@ class ProjectionCapture {
     private var height = 0
     private var dpi = 0
     private val running = AtomicBoolean(false)
-
-    /** 最新帧槽：慢消费时丢旧帧，不排队。 */
-    @Volatile private var pending: Image? = null
 
     private var onFrame: ((FrameAccess) -> Unit)? = null
     private var onClosed: ((String) -> Unit)? = null
@@ -54,28 +53,36 @@ class ProjectionCapture {
         thread = t
         val h = Handler(t.looper)
         handler = h
-        reader = newReader(width, height, h)
-        display = projection.createVirtualDisplay(
-            "substitution-timer", width, height, dpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader!!.surface, null, h,
-        )
+        try {
+            createDisplay(projection, h)
+        } catch (failure: Throwable) {
+            // 建不起来时调用方拿不到实例，线程/reader/投影只能在这里收掉
+            stop()
+            throw failure
+        }
     }
 
+    private fun createDisplay(projection: MediaProjection, h: Handler) {
+        val r = newReader(width, height, h)
+        reader = r
+        display = checkNotNull(
+            projection.createVirtualDisplay(
+                "substitution-timer", width, height, dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                r.surface, null, h,
+            ),
+        ) { "VirtualDisplay 创建失败" }
+    }
+
+    /** acquireLatestImage 自带"只留最新帧"：慢消费时旧帧由 reader 丢弃，不排队。 */
     private fun newReader(width: Int, height: Int, h: Handler): ImageReader =
         ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).also { r ->
-            r.setOnImageAvailableListener({ ir ->
-                val next = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
-                pending?.close() // 丢旧帧不排队
-                pending = next
-                drain()
-            }, h)
+            r.setOnImageAvailableListener({ ir -> ir.acquireLatestImage()?.let(::deliver) }, h)
         }
 
-    private fun drain() {
-        val image = pending ?: return
-        pending = null
-        val callback = onFrame ?: run { image.close(); return }
+    private fun deliver(image: Image) {
+        // stop() 之后仍可能有已排队的帧：会话已结束，不再交给调用方
+        val callback = onFrame.takeIf { running.get() } ?: run { image.close(); return }
         val access = object : FrameAccess {
             override val width = image.width
             override val height = image.height
@@ -164,74 +171,69 @@ class ProjectionCapture {
         } finally {
             image.close()
         }
-        if (!running.get()) onClosed?.invoke("stopped")
     }
 
     /**
-     * VirtualDisplay 被系统夺走（如第三方录屏抢投影）时的恢复策略：
-     * - API < 34：复用同一 MediaProjection 令牌重建 reader+VD，失败走 onClosed；
-     * - API ≥ 34：同一 MediaProjection 只允许一次 createVirtualDisplay——
-     *   重建必然抛异常，直接上报关闭，由调用方走降级通道或重新授权。
+     * 帧流静默时的恢复：
+     * - API < 34：复用同一 MediaProjection 令牌重建 reader+VD（VD 被第三方录屏夺走时有效）；
+     * - API ≥ 34：同一 MediaProjection 只允许一次 createVirtualDisplay，改为给现有 VD 换
+     *   新 Surface。VD 还活着时换 Surface 会立刻合成一帧——画面静止（加载页卡住、单应用
+     *   共享的静态界面）与通道真死由此区分开，不必直接判会话丢失。
      */
-    fun restart() {
-        if (!running.get()) return
-        if (android.os.Build.VERSION.SDK_INT >= 34) {
-            android.util.Log.w(TAG, "VD restart unsupported on API34+ (single-use projection)")
-            onClosed?.invoke("projection_vd_single_use")
-            return
-        }
-        val p = projection ?: return
-        val h = handler ?: return
-        h.post {
-            pending?.close(); pending = null
+    fun restart() = onCaptureThread("restart") { h ->
+        if (Build.VERSION.SDK_INT >= 34) {
+            rebindSurface(h)
+        } else {
             display?.release(); display = null
             reader?.close(); reader = null
-            try {
-                reader = newReader(width, height, h)
-                display = p.createVirtualDisplay(
-                    "substitution-timer", width, height, dpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    reader!!.surface, null, h,
-                )
-            } catch (t: Throwable) {
-                android.util.Log.e(TAG, "capture restart failed", t)
-                onClosed?.invoke("restart_failed:${t.message}")
-            }
+            projection?.let { createDisplay(it, h) }
         }
     }
 
-    /** 旋转/共享尺寸变化：重建 reader+surface 并 resize VirtualDisplay，不重复 createVirtualDisplay。 */
-    fun resize(width: Int, height: Int, dpi: Int) {
+    /** 旋转/共享尺寸变化：换 reader+surface 并 resize VirtualDisplay，不重复 createVirtualDisplay。 */
+    fun resize(width: Int, height: Int, dpi: Int) = onCaptureThread("resize") { h ->
+        // 系统在捕获开始时必回调一次当前尺寸，没变就不必重建
+        if (width == this.width && height == this.height && dpi == this.dpi) return@onCaptureThread
+        this.width = width; this.height = height; this.dpi = dpi
+        rebindSurface(h)
+    }
+
+    private fun rebindSurface(h: Handler) {
         val vd = display ?: return
+        val old = reader
+        val next = newReader(width, height, h)
+        reader = next
+        try {
+            vd.surface = next.surface
+            vd.resize(width, height, dpi)
+        } finally {
+            old?.close() // 新 Surface 接上后才关旧的，VD 不会对着已废弃的 Surface 输出
+        }
+    }
+
+    /** 重建操作统一在采集线程执行；stop() 先到则整个跳过，不会再建出没人释放的 reader。 */
+    private fun onCaptureThread(action: String, block: (Handler) -> Unit) {
         val h = handler ?: return
         h.post {
+            if (!running.get()) return@post
             try {
-                pending?.close(); pending = null
-                reader?.close()
-                reader = newReader(width, height, h)
-                vd.surface = reader!!.surface
-                vd.resize(width, height, dpi)
+                block(h)
             } catch (t: Throwable) {
-                android.util.Log.e(TAG, "capture resize failed", t)
-                onClosed?.invoke("resize_failed:${t.message}")
+                android.util.Log.e(TAG, "capture $action failed", t)
+                onClosed?.invoke("${action}_failed:${t.message}")
             }
         }
     }
 
+    /** 主动停止：释放 VD/reader 并终止投影令牌，不触发 onClosed。 */
     fun stop() {
         if (!running.getAndSet(false)) return
-        val h = handler
-        if (h != null) {
-            h.post {
-                pending?.close(); pending = null
-                display?.release(); display = null
-                reader?.close(); reader = null
-                projection?.stop(); projection = null
-                onFrame = null; onClosed = null
-                thread?.quitSafely(); thread = null; handler = null
-            }
-        } else {
+        handler?.post {
+            display?.release(); display = null
+            reader?.close(); reader = null
             projection?.stop(); projection = null
+            onFrame = null; onClosed = null
+            thread?.quitSafely()
         }
     }
 }
