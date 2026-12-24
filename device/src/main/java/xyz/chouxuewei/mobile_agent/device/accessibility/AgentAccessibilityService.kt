@@ -12,8 +12,10 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import xyz.chouxuewei.mobile_agent.core.GestureStroke
 import xyz.chouxuewei.mobile_agent.core.NodeRef
 import xyz.chouxuewei.mobile_agent.core.NodeBounds
@@ -39,6 +41,41 @@ class AccessibilityScreenshotException(
 ) : IllegalStateException(localizedText("窗口截图失败，系统错误码：$errorCode", "Window screenshot failed; system error code: $errorCode")) {
     val isRateLimited: Boolean
         get() = errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+}
+
+/**
+ * 系统限制截图频率（Android 11 每秒一次，之后约 333 毫秒一次），桌面桥预览与识别共用这个配额。
+ * 被拒绝的请求不会重置计时，因此短间隔轮询可以在配额恢复后立刻拿到画面。
+ */
+internal suspend fun <T> retryRateLimitedScreenshot(capture: suspend () -> T): T {
+    repeat(SCREENSHOT_RETRIES) {
+        try {
+            return capture()
+        } catch (error: AccessibilityScreenshotException) {
+            if (!error.isRateLimited) throw error
+            delay(SCREENSHOT_RETRY_DELAY_MS)
+        }
+    }
+    return capture()
+}
+
+private const val SCREENSHOT_RETRIES = 11
+private const val SCREENSHOT_RETRY_DELAY_MS = 100L
+private const val CALLBACK_TIMEOUT_MS = 5_000L
+
+/** 追加文字时的完整内容。占位提示不是用户输入；密码框只能读到掩码，拼上去会改坏原密码。 */
+internal fun resultingInputText(
+    current: String?,
+    showingHint: Boolean,
+    password: Boolean,
+    text: String,
+    mode: TextInputMode,
+): String {
+    val existing = if (mode == TextInputMode.REPLACE || showingHint) "" else current.orEmpty()
+    require(!password || existing.isEmpty()) {
+        localizedText("密码框的原内容不可读取，无法追加；请改用覆盖输入", "The existing password cannot be read, so text cannot be appended. Replace the whole value instead.")
+    }
+    return existing + text
 }
 
 class AgentAccessibilityService : AccessibilityService() {
@@ -83,6 +120,8 @@ class AgentAccessibilityService : AccessibilityService() {
                         node.contentDescription.isNullOrBlank() && !node.isEditable &&
                         !node.isClickable && !node.isLongClickable && !node.isScrollable)) return@mapNotNull null
                 val bounds = Rect().also(node::getBoundsInScreen)
+                // 少数 WebView 与列表项会上报左右颠倒的矩形；一个坏节点不能让整次识别失败。
+                if (bounds.right < bounds.left || bounds.bottom < bounds.top) return@mapNotNull null
                 NodeSnapshot(
                     ref = node.reference(bounds),
                     bounds = NodeBounds(bounds.left, bounds.top, bounds.right, bounds.bottom),
@@ -143,20 +182,7 @@ class AgentAccessibilityService : AccessibilityService() {
     /** Android 14 起可直接截取目标窗口；其它悬浮层不会进入返回的像素。 */
     suspend fun captureWindow(target: AccessibilityWindowTarget): AccessibilityWindowCapture {
         check(Build.VERSION.SDK_INT >= 34) { localizedText("窗口截图需要 Android 14 或更高版本", "Window screenshots require Android 14 or later.") }
-        val result = suspendCancellableCoroutine<ScreenshotResult> { continuation ->
-            takeScreenshotOfWindow(target.id, mainExecutor, object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    if (continuation.isActive) continuation.resume(screenshot)
-                    else screenshot.hardwareBuffer.close()
-                }
-
-                override fun onFailure(errorCode: Int) {
-                    if (continuation.isActive) {
-                        continuation.resumeWithException(AccessibilityScreenshotException(errorCode))
-                    }
-                }
-            })
-        }
+        val result = awaitScreenshot { callback -> takeScreenshotOfWindow(target.id, mainExecutor, callback) }
         val buffer = result.hardwareBuffer
         return try {
             AccessibilityWindowCapture(decodeHardwareBuffer(result), target)
@@ -168,20 +194,7 @@ class AgentAccessibilityService : AccessibilityService() {
     /** Android 11 起可截取整块显示，包含状态栏与悬浮层；系统对同一窗口/显示有最短间隔限制。 */
     suspend fun captureDisplay(displayId: Int): Bitmap {
         check(Build.VERSION.SDK_INT >= 30) { localizedText("屏幕截图需要 Android 11 或更高版本", "Display screenshots require Android 11 or later.") }
-        val result = suspendCancellableCoroutine<ScreenshotResult> { continuation ->
-            takeScreenshot(displayId, mainExecutor, object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    if (continuation.isActive) continuation.resume(screenshot)
-                    else screenshot.hardwareBuffer.close()
-                }
-
-                override fun onFailure(errorCode: Int) {
-                    if (continuation.isActive) {
-                        continuation.resumeWithException(AccessibilityScreenshotException(errorCode))
-                    }
-                }
-            })
-        }
+        val result = awaitScreenshot { callback -> takeScreenshot(displayId, mainExecutor, callback) }
         val buffer = result.hardwareBuffer
         return try {
             decodeHardwareBuffer(result)
@@ -189,6 +202,24 @@ class AgentAccessibilityService : AccessibilityService() {
             buffer.close()
         }
     }
+
+    /** 系统偶尔不回调（例如服务正在重连）；没有上限会让设备会话的锁一直被占用。 */
+    private suspend fun awaitScreenshot(request: (TakeScreenshotCallback) -> Unit): ScreenshotResult =
+        withTimeoutOrNull(CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine { continuation ->
+                request(object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        continuation.resume(screenshot) { _, abandoned, _ -> abandoned.hardwareBuffer.close() }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(AccessibilityScreenshotException(errorCode))
+                        }
+                    }
+                })
+            }
+        } ?: throw IllegalStateException(localizedText("系统没有返回截图", "The system did not return a screenshot."))
 
     private suspend fun decodeHardwareBuffer(result: ScreenshotResult): Bitmap =
         withContext(Dispatchers.Default) {
@@ -216,23 +247,32 @@ class AgentAccessibilityService : AccessibilityService() {
             moveTo(x.toFloat(), y.toFloat())
             lineTo(x.toFloat(), y.toFloat())
         }
-        builder.addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs, false))
-        suspendCancellableCoroutine { continuation ->
-            val accepted = dispatchGesture(builder.build(), object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (continuation.isActive) continuation.resume(Unit)
-                }
+        builder.addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+        dispatchAndAwait(
+            builder.build(), durationMs,
+            cancelled = localizedText("目标应用取消了点击手势", "The target app cancelled the tap gesture."),
+            rejected = localizedText("系统未接受点击手势", "The system did not accept the tap gesture."),
+        )
+    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (continuation.isActive) {
-                        continuation.resumeWithException(IllegalStateException(localizedText("目标应用取消了点击手势", "The target app cancelled the tap gesture.")))
+    /** 只有系统确认手势完整执行才返回；被拒绝、被取消或迟迟没有回调都按失败处理。 */
+    private suspend fun dispatchAndAwait(gesture: GestureDescription, durationMs: Long, cancelled: String, rejected: String) {
+        withTimeoutOrNull(durationMs + CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine<Unit> { continuation ->
+                val accepted = dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (continuation.isActive) continuation.resume(Unit)
                     }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (continuation.isActive) continuation.resumeWithException(IllegalStateException(cancelled))
+                    }
+                }, null)
+                if (!accepted && continuation.isActive) {
+                    continuation.resumeWithException(IllegalStateException(rejected))
                 }
-            }, null)
-            if (!accepted && continuation.isActive) {
-                continuation.resumeWithException(IllegalStateException(localizedText("系统未接受点击手势", "The system did not accept the tap gesture.")))
             }
-        }
+        } ?: throw IllegalStateException(localizedText("系统没有确认手势是否完成", "The system did not confirm whether the gesture completed."))
     }
 
     fun writeText(displayId: Int, text: String, nodeRef: NodeRef?, mode: TextInputMode) {
@@ -249,7 +289,13 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             val target = requested ?: editable.singleOrNull { it.isFocused } ?: editable.singleOrNull()
             checkNotNull(target) { localizedText("目标显示没有唯一可编辑节点，请先点选输入框", "The target display has no unique editable node. Tap a text field first.") }
-            val value = if (mode == TextInputMode.APPEND) target.text?.toString().orEmpty() + text else text
+            val value = resultingInputText(
+                current = target.text?.toString(),
+                showingHint = Build.VERSION.SDK_INT >= 26 && target.isShowingHintText,
+                password = target.isPassword,
+                text = text,
+                mode = mode,
+            )
             require(value.length <= 2_000) { localizedText("输入后的总文本不能超过 2000 字符", "The resulting text cannot exceed 2000 characters.") }
             check(target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
@@ -283,25 +329,13 @@ class AgentAccessibilityService : AccessibilityService() {
                 path,
                 stroke.startTimeMs,
                 stroke.durationMs,
-                false,
             ))
         }
-        suspendCancellableCoroutine { continuation ->
-            val accepted = dispatchGesture(builder.build(), object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (continuation.isActive) continuation.resume(Unit)
-                }
-
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (continuation.isActive) {
-                        continuation.resumeWithException(IllegalStateException(localizedText("目标应用取消了复杂手势", "The target app cancelled the complex gesture.")))
-                    }
-                }
-            }, null)
-            if (!accepted && continuation.isActive) {
-                continuation.resumeWithException(IllegalStateException(localizedText("系统未接受复杂手势", "The system did not accept the complex gesture.")))
-            }
-        }
+        dispatchAndAwait(
+            builder.build(), strokes.maxOf { it.startTimeMs + it.durationMs },
+            cancelled = localizedText("目标应用取消了复杂手势", "The target app cancelled the complex gesture."),
+            rejected = localizedText("系统未接受复杂手势", "The system did not accept the complex gesture."),
+        )
     }
 
     private fun actionKind(actionId: Int): NodeActionKind? = when (actionId) {

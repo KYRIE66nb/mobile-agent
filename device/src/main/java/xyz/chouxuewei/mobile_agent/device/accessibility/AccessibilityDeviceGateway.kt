@@ -12,7 +12,9 @@ import android.accessibilityservice.AccessibilityService
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -29,11 +31,13 @@ import xyz.chouxuewei.mobile_agent.core.ExecutionSession
 import xyz.chouxuewei.mobile_agent.core.GestureStroke
 import xyz.chouxuewei.mobile_agent.core.GesturePoint
 import xyz.chouxuewei.mobile_agent.core.LaunchableApp
-import xyz.chouxuewei.mobile_agent.core.NodeSnapshot
 import xyz.chouxuewei.mobile_agent.core.Observation
 import xyz.chouxuewei.mobile_agent.core.Screenshot
 import xyz.chouxuewei.mobile_agent.core.Viewport
 import xyz.chouxuewei.mobile_agent.device.CoordinateMapper
+import xyz.chouxuewei.mobile_agent.device.DisplayGeometry
+import xyz.chouxuewei.mobile_agent.device.displayGeometry
+import xyz.chouxuewei.mobile_agent.device.staleCoordinates
 
 /**
  * 免 Root 的主屏执行通道：节点树、坐标手势、语义动作、文本输入都走无障碍服务，
@@ -45,7 +49,6 @@ class AccessibilityDeviceGateway(
 ) : DeviceGateway {
     companion object {
         private const val SCREENSHOT_JPEG_QUALITY = 82
-        private const val SCREENSHOT_RETRY_DELAY_MS = 350L
         private const val DISPLAY_ID = 0
     }
 
@@ -57,6 +60,8 @@ class AccessibilityDeviceGateway(
         val session: ExecutionSession,
         var viewport: Viewport,
         var latestObservation: Observation? = null,
+        /** 取得 latestObservation 时的显示几何，坐标动作执行前用来确认屏幕没有旋转。 */
+        var observedGeometry: DisplayGeometry? = null,
     )
 
     /** 只读无障碍连接状态，不触发任何系统弹窗。 */
@@ -90,6 +95,8 @@ class AccessibilityDeviceGateway(
                 .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, LaunchableApp::label).thenBy(LaunchableApp::packageName))
         }
         DeviceResult.Success(apps)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (error: Exception) {
         DeviceResult.Failure(error.message ?: localizedText("读取本机应用列表失败", "Failed to read the installed app list."))
     }
@@ -151,9 +158,12 @@ class AccessibilityDeviceGateway(
                 localizedText("无障碍服务已断开", "The accessibility service disconnected.")
             )
         try {
+            // 先记下几何再截图：识别途中旋转时，随后的坐标动作会被拒绝并要求重新识别。
+            val geometry = appContext.displayGeometry(DISPLAY_ID)
             current.viewport = mainDisplayViewport()
-            val screenshot = if (includeScreenshot) captureDisplayWithRetry(service, current.viewport) else null
-            val (nodes, foregroundPackage) = withContext(Dispatchers.Main.immediate) {
+            val screenshot = if (includeScreenshot) captureDisplay(service) else null
+            // 节点树由大量跨进程调用拼成，不能占用主线程。
+            val (nodes, foregroundPackage) = withContext(Dispatchers.Default) {
                 service.snapshot(DISPLAY_ID) to service.focusedApplicationWindow(
                     DISPLAY_ID, excludeOwnPackage = false,
                 )?.packageName
@@ -170,7 +180,10 @@ class AccessibilityDeviceGateway(
                 nodes = nodes,
             )
             current.latestObservation = observation
+            current.observedGeometry = geometry
             DeviceResult.Success(observation)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
             AgentLog.e("Device", error) { "a11y_observe_failed session=$sessionId" }
             DeviceResult.Failure(error.message ?: error.javaClass.simpleName)
@@ -196,6 +209,10 @@ class AccessibilityDeviceGateway(
             }
             latest
         }
+        staleCoordinates(action, current.observedGeometry) { appContext.displayGeometry(DISPLAY_ID) }?.let {
+            current.latestObservation = null
+            return@withLock it
+        }
         try {
             when (action) {
                 is Action.Tap -> tap(observation!!, action.x, action.y, 60L)
@@ -206,10 +223,10 @@ class AccessibilityDeviceGateway(
                         durationMs = action.durationMs.toLong(),
                     ),
                 ))
-                is Action.InputText -> withContext(Dispatchers.Main.immediate) {
+                is Action.InputText -> withContext(Dispatchers.Default) {
                     service.writeText(DISPLAY_ID, action.text, action.node, action.mode)
                 }
-                is Action.PerformNodeAction -> withContext(Dispatchers.Main.immediate) {
+                is Action.PerformNodeAction -> withContext(Dispatchers.Default) {
                     service.performNodeAction(DISPLAY_ID, action.node, action.action)
                 }
                 is Action.MultiStrokeGesture -> gesture(observation!!, action.strokes)
@@ -225,24 +242,33 @@ class AccessibilityDeviceGateway(
                     check(accessibilityConnected()) { localizedText("无障碍服务尚未连接", "The accessibility service is not connected.") }
                 }
             }
-            if (needsObservation) current.latestObservation = null
+            // 按键、启动应用和等待同样会改变界面，之前的坐标与节点一律作废。
+            current.latestObservation = null
             ActionResult.Performed()
         } catch (error: IllegalArgumentException) {
             ActionResult.TargetMismatch(error.message ?: localizedText("动作参数无效", "Invalid action arguments."))
+        } catch (cancelled: CancellationException) {
+            current.latestObservation = null
+            throw cancelled
         } catch (error: Exception) {
+            // 失败的动作可能已经部分生效，旧识别结果不能继续使用。
+            current.latestObservation = null
             AgentLog.e("Device", error) { "a11y_action_failed session=$sessionId action=${action.javaClass.simpleName}" }
             ActionResult.Failure(error.message ?: error.javaClass.simpleName)
         }
     }
 
-    override suspend fun closeSession(sessionId: String): DeviceResult<Unit> = mutex.withLock {
-        val current = active ?: return@withLock DeviceResult.SessionExpired(localizedText("会话已关闭", "Session closed."))
-        if (current.session.id != sessionId) {
-            return@withLock DeviceResult.SessionExpired(localizedText("会话标识不匹配", "Session ID mismatch."))
+    /** 调用方被取消时也必须关掉会话，否则之后的 openSession 会一直提示已有操作在进行。 */
+    override suspend fun closeSession(sessionId: String): DeviceResult<Unit> = withContext(NonCancellable) {
+        mutex.withLock {
+            val current = active ?: return@withLock DeviceResult.SessionExpired(localizedText("会话已关闭", "Session closed."))
+            if (current.session.id != sessionId) {
+                return@withLock DeviceResult.SessionExpired(localizedText("会话标识不匹配", "Session ID mismatch."))
+            }
+            active = null
+            AgentLog.i("Device") { "a11y_session_closed session=$sessionId" }
+            DeviceResult.Success(Unit)
         }
-        active = null
-        AgentLog.i("Device") { "a11y_session_closed session=$sessionId" }
-        DeviceResult.Success(Unit)
     }
 
     private suspend fun tap(observation: Observation, x: Int, y: Int, durationMs: Long) {
@@ -311,17 +337,10 @@ class AccessibilityDeviceGateway(
         appContext.startActivity(intent)
     }
 
-    private suspend fun captureDisplayWithRetry(
-        service: AgentAccessibilityService,
-        viewport: Viewport,
-    ): Screenshot? {
-        val bitmap = try {
+    private suspend fun captureDisplay(service: AgentAccessibilityService): Screenshot {
+        val bitmap = retryRateLimitedScreenshot {
             withContext(Dispatchers.Main.immediate) { service.captureDisplay(DISPLAY_ID) }
-        } catch (error: AccessibilityScreenshotException) {
-            if (!error.isRateLimited) throw error
-            delay(SCREENSHOT_RETRY_DELAY_MS)
-            withContext(Dispatchers.Main.immediate) { service.captureDisplay(DISPLAY_ID) }
-        } ?: return null
+        }
         return try {
             val encoded = withContext(Dispatchers.Default) {
                 ByteArrayOutputStream().use { output ->
