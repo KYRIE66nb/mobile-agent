@@ -121,11 +121,11 @@ Real captures from a physical device — no mockups. The dark floating pill on s
   </tr>
 </table>
 
-### Naruto substitution timer — real match footage
+### Naruto substitution timer — real device footage
 
 https://github.com/user-attachments/assets/2d88800f-3ffe-45b2-bfee-56f474d6c136
 
-Arena footage: enemy substitution "estimated recovered", own suspected substitution counting down at 7.0s — all inferred from pixels on-device, no model call, no network.
+Training-ground footage on a real device: enemy substitution "estimated recovered", own suspected substitution counting down at 7.0s — all inferred from pixels on-device, no model call, no network.
 
 <table>
   <tr>
