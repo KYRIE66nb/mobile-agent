@@ -181,10 +181,10 @@ fun ChatApp(app: PrototypeApplication) {
     val speechSettings by app.speechSettings.settings.collectAsState(initial = SpeechSettings())
     val voiceInputState by app.voiceInput.state.collectAsState()
     val messages by remember(current) {
-        current?.let(app.conversations::observeMessages) ?: flowOf(emptyList())
+        current?.let { app.conversations.observeMessages(it).reuseUnchanged(Message::id) } ?: flowOf(emptyList())
     }.collectAsState(emptyList())
     val toolCalls by remember(current) {
-        current?.let(app.conversations::observeToolCalls) ?: flowOf(emptyList())
+        current?.let { app.conversations.observeToolCalls(it).reuseUnchanged(ToolCallRecord::id) } ?: flowOf(emptyList())
     }.collectAsState(emptyList())
     val conversationArtifacts by remember(current) {
         current?.let(app.artifacts::observeArtifacts) ?: flowOf(emptyList<Artifact>())
@@ -1073,6 +1073,8 @@ private fun ChatTimeline(
     var follow by rememberSaveable { mutableStateOf(true) }
     var programmaticScroll by remember { mutableStateOf(false) }
     val latestIndex = messages.size + if (notice != null) 1 else 0
+    val callsByReply = remember(toolCalls) { toolCalls.groupBy(ToolCallRecord::replyMessageId) }
+    val artifactsByReply = remember(artifacts) { artifacts.groupBy(Artifact::replyMessageId) }
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, below) ->
             if (scrolling && !programmaticScroll) {
@@ -1102,8 +1104,8 @@ private fun ChatTimeline(
                 items(messages, key = { it.id }) { message ->
                     MessageRow(
                         message,
-                        toolCalls.filter { it.replyMessageId == message.id },
-                        artifacts.filter { it.replyMessageId == message.id },
+                        callsByReply[message.id].orEmpty(),
+                        artifactsByReply[message.id].orEmpty(),
                         toolTitles,
                         artifactActions,
                     )

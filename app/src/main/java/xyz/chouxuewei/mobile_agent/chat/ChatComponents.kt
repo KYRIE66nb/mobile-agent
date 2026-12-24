@@ -236,6 +236,10 @@ fun ToolSummaryRow(summary: ToolSummary) {
     }
 }
 
+// 流式回复每次刷新都会重新切段，正则只编译一次。
+private val PARAGRAPH_BREAK = Regex("\n\\s*\n")
+private val LINK_OR_BOLD = Regex("\\[([^\\]]+)]\\((https?://[^ )]+)\\)|\\*\\*([^*]+)\\*\\*")
+
 /** 轻量原生 Markdown：代码与宽表格横向滚动，链接仅开放 http(s)。 */
 @Composable
 fun ReplyBody(text: String) {
@@ -256,7 +260,7 @@ fun ReplyBody(text: String) {
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 } else {
-                    block.trim().split(Regex("\n\\s*\n")).filter(String::isNotBlank).forEach { paragraph ->
+                    block.trim().split(PARAGRAPH_BREAK).filter(String::isNotBlank).forEach { paragraph ->
                         MarkdownParagraph(paragraph) { url -> runCatching { uriHandler.openUri(url) } }
                     }
                 }
@@ -284,9 +288,8 @@ private fun MarkdownParagraph(paragraph: String, onOpenUrl: (String) -> Unit) {
 }
 
 private fun linkAndBoldText(value: String, accent: Color): AnnotatedString = buildAnnotatedString {
-    val regex = Regex("\\[([^\\]]+)]\\((https?://[^ )]+)\\)|\\*\\*([^*]+)\\*\\*")
     var start = 0
-    regex.findAll(value).forEach { match ->
+    LINK_OR_BOLD.findAll(value).forEach { match ->
         append(value.substring(start, match.range.first))
         if (match.groupValues[2].isNotEmpty()) {
             pushStringAnnotation("url", match.groupValues[2])
