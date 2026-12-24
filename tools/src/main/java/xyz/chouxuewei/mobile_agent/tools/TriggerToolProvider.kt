@@ -4,10 +4,10 @@ import xyz.chouxuewei.mobile_agent.core.localizedText
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -28,6 +28,9 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+
+/** 授权卡片展示的指令长度；更长的部分以省略号提示仍有内容。 */
+private const val APPROVAL_INSTRUCTION_CHARS = 500
 
 /**
  * 触发器管理：模型帮用户创建定时/通知/周期任务。
@@ -105,18 +108,34 @@ class TriggerToolProvider(
     override fun approvalSummary(call: RequestedToolCall): String? = runCatching {
         val args = call.arguments()
         when (call.toolId) {
-            "trigger_save" -> localizedText(
-                "保存任务「${args["name"]?.jsonPrimitive?.contentOrNull.orEmpty()}」",
-                "Save task \"${args["name"]?.jsonPrimitive?.contentOrNull.orEmpty()}\"",
-            ) + (args["tool_scope"] as? JsonArray)?.let { scope ->
-                localizedText("，工具范围：", "; tool scope: ") +
-                    scope.joinToString(",") { it.jsonPrimitive.contentOrNull.orEmpty() }
-            }.orEmpty()
-            "trigger_run_now" -> localizedText("立即执行任务", "Run task now")
-            "trigger_delete" -> localizedText("删除定时任务", "Delete scheduled task")
+            "trigger_save" -> {
+                val existing = existing(args)
+                val name = args["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val scope = effectiveScope(args, existing).joinToString(",")
+                val instruction = instruction(args, existing).orEmpty()
+                localizedText("保存任务「$name」", "Save task \"$name\"") +
+                    // 修改任务时省略的参数会沿用旧值；不展示的话，用户看不出新指令将带着哪些权限无人值守执行。
+                    localizedText("\n工具范围：$scope", "\nTool scope: $scope") +
+                    localizedText("\n执行指令：", "\nInstruction: ") +
+                    instruction.take(APPROVAL_INSTRUCTION_CHARS) + if (instruction.length > APPROVAL_INSTRUCTION_CHARS) "…" else ""
+            }
+            "trigger_run_now" -> localizedText("立即执行任务", "Run task now") + existing(args)?.let { "「${it.name}」" }.orEmpty()
+            "trigger_delete" -> localizedText("删除定时任务", "Delete scheduled task") + existing(args)?.let { "「${it.name}」" }.orEmpty()
             else -> null
         }
     }.getOrNull()
+
+    private fun existing(args: JsonObject): TriggerSpec? = args["id"]?.jsonPrimitive?.contentOrNull
+        ?.let { id -> controller.specs.value.firstOrNull { it.id == id } }
+
+    /** 授权卡片与保存必须得出同样的结果，否则用户批准的和实际执行的不是一回事。 */
+    private fun effectiveScope(args: JsonObject, existing: TriggerSpec?): Set<String> =
+        (args["tool_scope"] as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf(String::isNotBlank) }?.toSet()
+            ?: existing?.toolScope ?: TriggerSpec.DEFAULT_SCOPE
+
+    private fun instruction(args: JsonObject, existing: TriggerSpec?): String? =
+        args["instruction"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank) ?: existing?.instruction
 
     private suspend fun list(): ToolResult {
         val specs = controller.specs.value
@@ -142,7 +161,7 @@ class TriggerToolProvider(
         }.toString(), localizedText("已列出 ${specs.size} 个定时任务", "Listed ${specs.size} scheduled tasks"))
     }
 
-    private suspend fun save(args: kotlinx.serialization.json.JsonObject): ToolResult {
+    private suspend fun save(args: JsonObject): ToolResult {
         val kind = when (args["kind"]?.jsonPrimitive?.contentOrNull) {
             "schedule" -> TriggerKind.SCHEDULE
             "notification" -> TriggerKind.NOTIFICATION
@@ -163,6 +182,12 @@ class TriggerToolProvider(
         val now = System.currentTimeMillis()
         val fireAt = args["fire_in_minutes"]?.jsonPrimitive?.longOrNull?.let { now + it * 60_000L }
             ?: args["fire_at_epoch_ms"]?.jsonPrimitive?.longOrNull
+        if (kind == TriggerKind.SCHEDULE && fireAt != null && (repeat ?: TriggerRepeat.NONE) == TriggerRepeat.NONE) {
+            // 过去的时刻会保存成功却永远不触发；模型换算时间戳出错时必须当场知道。
+            require(fireAt > now) {
+                localizedText("触发时间 ${formatTime(fireAt)} 已经过去，当前是 ${formatTime(now)}", "Fire time ${formatTime(fireAt)} is in the past; it is now ${formatTime(now)}")
+            }
+        }
         val hasMatchArg = listOf("match_package", "match_title", "match_text")
             .any { !args[it]?.jsonPrimitive?.contentOrNull.isNullOrBlank() }
         val match = if (kind == TriggerKind.NOTIFICATION && hasMatchArg) NotificationMatch(
@@ -170,10 +195,10 @@ class TriggerToolProvider(
             titlePattern = args["match_title"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
             textPattern = args["match_text"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
         ) else null
-        val scope = (args["tool_scope"] as? JsonArray)
-            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf(String::isNotBlank) }?.toSet()
-            ?: TriggerSpec.DEFAULT_SCOPE
-        val unknown = scope - knownToolIds()
+        val existing = existing(args)
+        val scope = effectiveScope(args, existing)
+        // 沿用的旧范围可能含已下线的工具；它们执行时本来就不可用，不应妨碍修改任务。
+        val unknown = scope - knownToolIds() - existing?.toolScope.orEmpty()
         require(unknown.isEmpty()) {
             localizedText("工具范围包含不存在的工具：${unknown.joinToString()}", "Tool scope contains unknown tools: ${unknown.joinToString()}")
         }
@@ -184,8 +209,6 @@ class TriggerToolProvider(
                 "These tools cannot enter a trigger scope (privilege expansion or unattended deadlock): ${forbidden.joinToString()}",
             )
         }
-        val existing = args["id"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
-            ?.let { controller.spec(it) }
         val spec = TriggerSpec(
             id = existing?.id ?: newId(),
             name = args["name"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
@@ -202,13 +225,17 @@ class TriggerToolProvider(
             notification = match ?: existing?.notification,
             intervalMinutes = args["interval_minutes"]?.jsonPrimitive?.intOrNull
                 ?: existing?.intervalMinutes ?: TriggerSpec.MIN_INTERVAL_MINUTES,
-            instruction = args["instruction"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
-                ?: existing?.instruction ?: error(localizedText("缺少参数 instruction", "Missing parameter: instruction")),
-            toolScope = scope.takeIf { args.containsKey("tool_scope") } ?: existing?.toolScope ?: scope,
+            instruction = instruction(args, existing) ?: error(localizedText("缺少参数 instruction", "Missing parameter: instruction")),
+            toolScope = scope,
             cooldownMinutes = args["cooldown_minutes"]?.jsonPrimitive?.intOrNull ?: existing?.cooldownMinutes ?: 5,
             maxRunsPerDay = args["max_runs_per_day"]?.jsonPrimitive?.intOrNull ?: existing?.maxRunsPerDay ?: 12,
             notifyUser = args["notify_user"]?.jsonPrimitive?.booleanOrNull ?: existing?.notifyUser ?: true,
             conversationId = existing?.conversationId,
+            // 编辑不等于重置：丢掉这些会清空每日上限，并让周期任务立即多跑一次。失败计数则有意归零。
+            lastRunAt = existing?.lastRunAt,
+            lastStatus = existing?.lastStatus,
+            dailyFireDate = existing?.dailyFireDate ?: 0,
+            dailyFireCount = existing?.dailyFireCount ?: 0,
         )
         val saved = controller.upsert(spec)
         return ToolResult(buildJsonObject {
@@ -219,14 +246,14 @@ class TriggerToolProvider(
         }.toString(), localizedText("已保存任务「${saved.name}」", "Task \"${saved.name}\" saved"))
     }
 
-    private suspend fun delete(args: kotlinx.serialization.json.JsonObject): ToolResult {
+    private suspend fun delete(args: JsonObject): ToolResult {
         val id = args["id"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
             ?: error(localizedText("缺少参数 id", "Missing parameter: id"))
         controller.remove(id)
         return ToolResult("""{"deleted":true,"id":"$id"}""", localizedText("已删除定时任务", "Scheduled task deleted"))
     }
 
-    private suspend fun runNow(args: kotlinx.serialization.json.JsonObject): ToolResult {
+    private suspend fun runNow(args: JsonObject): ToolResult {
         val id = args["id"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
             ?: error(localizedText("缺少参数 id", "Missing parameter: id"))
         val summary = controller.runNow(id)
