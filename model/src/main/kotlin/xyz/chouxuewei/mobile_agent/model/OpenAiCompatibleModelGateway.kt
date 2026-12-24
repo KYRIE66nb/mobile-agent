@@ -4,7 +4,6 @@ import xyz.chouxuewei.mobile_agent.core.localizedText
 import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -18,12 +17,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import okio.ByteString.Companion.toByteString
 import xyz.chouxuewei.mobile_agent.core.Action
 import xyz.chouxuewei.mobile_agent.core.AppTarget
@@ -244,26 +241,13 @@ private class OpenAiApiClient(private val client: OkHttpClient) {
         }
     }
 
-    private suspend fun Call.awaitBody(): String = suspendCancellableCoroutine { continuation ->
-        continuation.invokeOnCancellation { cancel() }
-        enqueue(object : Callback {
-            override fun onFailure(call: Call, error: IOException) {
-                if (continuation.isActive) continuation.resumeWith(Result.failure(error))
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use {
-                    if (!continuation.isActive) return
-                    val body = it.body?.string().orEmpty()
-                    if (!it.isSuccessful) {
-                        val reason = serverError(body)
-                        continuation.resumeWith(Result.failure(IOException(localizedText("模型服务 HTTP ${it.code}：$reason", "Model service HTTP ${it.code}: $reason"))))
-                    } else {
-                        continuation.resumeWith(Result.success(body))
-                    }
-                }
-            }
-        })
+    private suspend fun Call.awaitBody(): String = await { response ->
+        val body = response.body?.string().orEmpty()
+        if (!response.isSuccessful) {
+            val reason = serverError(body)
+            throw IOException(localizedText("模型服务 HTTP ${response.code}：$reason", "Model service HTTP ${response.code}: $reason"))
+        }
+        body
     }
 
     private fun serverError(body: String): String = runCatching {
