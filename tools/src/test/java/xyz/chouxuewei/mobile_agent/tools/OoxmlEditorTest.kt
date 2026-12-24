@@ -8,6 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Assert.assertThrows
 
 class OoxmlEditorTest {
 
@@ -324,5 +325,234 @@ class OoxmlEditorTest {
         val rows = OoxmlEditor.parseSheetRows(xml, emptyList())
         assertEquals(1, rows.size)
         assertEquals("9", rows[0][0])
+    }
+
+    private fun documentXml(bytes: ByteArray) = String(OoxmlEditor.zipEntries(bytes)["word/document.xml"]!!, Charsets.UTF_8)
+
+    private fun workbook(vararg sheets: Triple<String, String, String>): ByteArray {
+        // sheets: 名称、sheetId、rels 中的 Target
+        val out = ByteArrayOutputStream()
+        val parts = linkedMapOf(
+            "xl/workbook.xml" to """<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.mapIndexed { i, s -> """<sheet name="${s.first}" sheetId="${s.second}" r:id="rId${i + 1}"/>""" }.joinToString("")}</sheets></workbook>""",
+            "xl/_rels/workbook.xml.rels" to """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.mapIndexed { i, s -> """<Relationship Id="rId${i + 1}" Target="${s.third}"/>""" }.joinToString("")}</Relationships>""",
+        )
+        sheets.indices.forEach { i ->
+            parts["xl/worksheets/sheet${i + 1}.xml"] = """<worksheet><sheetData><row r="1"><c r="A1"><v>${i + 1}</v></c></row></sheetData></worksheet>"""
+        }
+        OoxmlEditor.zipBytes(out, parts.mapValues { it.value.toByteArray(Charsets.UTF_8) })
+        return out.toByteArray()
+    }
+
+    @Test
+    fun `append goes after the last paragraph when an earlier section ends inside a paragraph`() {
+        val bytes = docxXml("""<w:p><w:pPr><w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr><w:r><w:t>第一节</w:t></w:r></w:p><w:p><w:r><w:t>第二节</w:t></w:r></w:p><w:sectPr><w:cols w:num="1"/></w:sectPr>""")
+        val edited = OoxmlEditor.editDocx(bytes, ops("""[{"op":"append","text":"结尾"}]"""))
+        assertEquals("第一节\n第二节\n结尾", OoxmlEditor.extractDocxText(edited.bytes))
+        assertTrue(documentXml(edited.bytes).contains("""<w:pPr><w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr><w:r><w:t>第一节"""))
+    }
+
+    @Test
+    fun `inserted paragraph does not copy the section break or paragraph mark format`() {
+        val bytes = docxXml("""<w:p><w:pPr><w:jc w:val="center"/><w:rPr><w:vanish/></w:rPr><w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>标题</w:t></w:r></w:p>""")
+        val xml = documentXml(OoxmlEditor.editDocx(bytes, ops("""[{"op":"insert_paragraph","after_index":0,"text":"新段"}]""")).bytes)
+        val inserted = OoxmlEditor.docxParagraphs(xml)[1]
+        assertFalse(inserted.contains("w:sectPr"))
+        assertTrue(inserted.contains("""<w:jc w:val="center"/>"""))
+        assertTrue(inserted.contains("""<w:r><w:rPr><w:b/></w:rPr>"""))
+    }
+
+    @Test
+    fun `replace keeps line breaks and tabs in the paragraph`() {
+        val bytes = docxXml("""<w:p><w:r><w:t>甲方：张三</w:t><w:br/><w:t>电话</w:t><w:tab/><w:t>123</w:t></w:r></w:p>""")
+        val xml = documentXml(OoxmlEditor.editDocx(bytes, ops("""[{"op":"replace","find":"张三","replace":"李四"}]""")).bytes)
+        assertTrue(xml.contains("<w:br/>"))
+        assertTrue(xml.contains("<w:tab/>"))
+        assertEquals("甲方：李四\n电话\t123", OoxmlEditor.docxParagraphText(OoxmlEditor.docxParagraphs(xml).single()))
+    }
+
+    @Test
+    fun `escaped entities are decoded exactly once`() {
+        assertEquals("&#65; &lt;", OoxmlEditor.unescapeXml("&amp;#65; &amp;lt;"))
+        assertEquals("AB", OoxmlEditor.unescapeXml("&#65;&#x42;"))
+        assertEquals("ab", OoxmlEditor.unescapeXml("a&#9999999;b"))
+    }
+
+    @Test
+    fun `control characters that would make the file unreadable are removed`() {
+        assertEquals("a\tb\nc", OoxmlEditor.escapeXml("a\tb\nc\u0000\u0008\u001b"))
+        assertEquals("&lt;&amp;&gt;", OoxmlEditor.escapeXml("<&>"))
+    }
+
+    @Test
+    fun `absolute relationship targets resolve from the package root`() {
+        // openpyxl 写出的就是这种绝对路径
+        val text = OoxmlEditor.extractXlsxText(workbook(Triple("数据", "1", "/xl/worksheets/sheet1.xml")))
+        assertEquals("Sheet: 数据\n1", text)
+    }
+
+    @Test
+    fun `sheet with a numeric name is matched by name before position`() {
+        val source = workbook(Triple("2023", "1", "worksheets/sheet1.xml"), Triple("2024", "2", "worksheets/sheet2.xml"))
+        val edited = OoxmlEditor.editXlsx(source, ops("""[{"op":"set_cell","sheet":"2024","cell":"A1","value":"改"},{"op":"set_cell","sheet":"1","cell":"A1","value":"一"}]"""))
+        assertEquals("Sheet: 2023\n一\n\nSheet: 2024\n改", OoxmlEditor.extractXlsxText(edited.bytes))
+    }
+
+    @Test
+    fun `insert_sheet does not reuse an existing sheet id`() {
+        // 删除过中间的工作表后，张数加一等于现存编号
+        val source = workbook(Triple("A", "1", "worksheets/sheet1.xml"), Triple("C", "3", "worksheets/sheet2.xml"))
+        val edited = OoxmlEditor.editXlsx(source, ops("""[{"op":"insert_sheet","name":"D"}]"""))
+        val xml = String(OoxmlEditor.zipEntries(edited.bytes)["xl/workbook.xml"]!!, Charsets.UTF_8)
+        val ids = Regex("sheetId=\"(\\d+)\"").findAll(xml).map { it.groupValues[1] }.toList()
+        assertEquals(ids.distinct(), ids)
+    }
+
+    @Test
+    fun `set_cell keeps the existing cell style`() {
+        val source = xlsxXml("""<worksheet><sheetData><row r="1"><c r="A1" s="7"><v>1</v></c></row></sheetData></worksheet>""")
+        val edited = OoxmlEditor.editXlsx(source, ops("""[{"op":"set_cell","cell":"A1","value":"x"}]"""))
+        assertTrue(String(OoxmlEditor.zipEntries(edited.bytes)["xl/worksheets/sheet1.xml"]!!).contains("""<c r="A1" s="7" """))
+    }
+
+    @Test
+    fun `invalid cell references are rejected instead of written to the file`() {
+        for (cell in listOf("A0", "ZZZZ1", "A99999999999", "1A")) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                OoxmlEditor.editXlsx(xlsxShared(), ops("""[{"op":"set_cell","cell":"$cell","value":"x"}]"""))
+            }
+        }
+    }
+
+    @Test
+    fun `far away column references do not allocate huge rows`() {
+        val xml = """<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="ZZZZZZ1"><v>2</v></c></row></sheetData>"""
+        assertEquals(listOf(listOf("1")), OoxmlEditor.parseSheetRows(xml, emptyList()))
+    }
+
+    @Test
+    fun `inspect reports real row numbers when blank rows are skipped`() {
+        val source = xlsxXml("""<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="5"><c r="A5"><v>5</v></c></row></sheetData></worksheet>""")
+        val sheet = OoxmlEditor.inspectXlsx(source).sheets.single()
+        assertEquals(listOf("1", "5"), sheet.previewRows)
+        assertEquals(listOf(1, 5), sheet.previewRowNumbers)
+    }
+
+    @Test
+    fun `unpacked size is limited by the bytes actually read`() {
+        val out = ByteArrayOutputStream()
+        // 流式写入的条目不带大小字段，旧实现的 entry.size 为 -1 会绕过上限
+        OoxmlEditor.zipBytes(out, mapOf("a.xml" to ByteArray(3_000_000), "b.xml" to "ok".toByteArray()))
+        org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            OoxmlEditor.zipEntries(out.toByteArray(), 1_000_000)
+        }
+        assertEquals(setOf("b.xml"), OoxmlEditor.zipEntries(out.toByteArray(), 1_000_000) { it == "b.xml" }.keys)
+    }
+
+    private fun sheetXml(bytes: ByteArray, part: String = "xl/worksheets/sheet1.xml") =
+        String(OoxmlEditor.zipEntries(bytes)[part]!!, Charsets.UTF_8)
+
+    private fun sheetOf(rows: String) =
+        """<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>$rows</sheetData></worksheet>"""
+
+    /** 每个单元格都必须在行内；自闭合的空行曾让新单元格落到 sheetData 下面。 */
+    @Test
+    fun `set_cell expands a self closing row`() {
+        val source = xlsxXml(sheetOf("""<row r="5" ht="30" customHeight="1"/><row r="6"><c r="A6"><v>1</v></c></row>"""))
+        val xml = sheetXml(OoxmlEditor.editXlsx(source, ops("""[{"op":"set_cell","cell":"B5","value":"x"}]""")).bytes)
+        assertTrue(xml, xml.contains("""<row r="5" ht="30" customHeight="1"><c r="B5""""))
+        assertTrue(xml, xml.contains("""</c></row><row r="6">"""))
+    }
+
+    @Test
+    fun `numbers are stored as numbers but identifiers stay text`() {
+        val source = xlsxXml(sheetOf("""<row r="1"><c r="A1"><v>1</v></c></row>"""))
+        val xml = sheetXml(OoxmlEditor.editXlsx(source, ops("""[{"op":"append_row","values":["500","-1.5","007","6901234567892","1e5"]}]""")).bytes)
+        assertTrue(xml, xml.contains("""<c r="A2"><v>500</v></c><c r="B2"><v>-1.5</v></c>"""))
+        listOf("C2" to "007", "D2" to "6901234567892", "E2" to "1e5").forEach { (ref, text) ->
+            assertTrue(xml, xml.contains("""<c r="$ref" t="inlineStr"><is><t xml:space="preserve">$text</t>"""))
+        }
+    }
+
+    @Test
+    fun `editing cells invalidates cached formula results and the calculation chain`() {
+        val parts = OoxmlEditor.zipEntries(xlsxXml(sheetOf("""<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c></row>"""))).toMutableMap()
+        parts["xl/calcChain.xml"] = "<calcChain/>".toByteArray()
+        parts["[Content_Types].xml"] = """<Types><Override PartName="/xl/calcChain.xml" ContentType="c"/><Override PartName="/xl/workbook.xml" ContentType="w"/></Types>""".toByteArray()
+        val source = ByteArrayOutputStream().also { OoxmlEditor.zipBytes(it, parts) }.toByteArray()
+        val outcome = OoxmlEditor.editXlsx(source, ops("""[{"op":"set_cell","cell":"A1","value":"5"}]"""))
+        val edited = OoxmlEditor.zipEntries(outcome.bytes)
+        assertFalse("xl/calcChain.xml" in edited)
+        assertEquals("""<Types><Override PartName="/xl/workbook.xml" ContentType="w"/></Types>""", String(edited["[Content_Types].xml"]!!))
+        assertTrue(String(edited["xl/workbook.xml"]!!).contains("""</sheets><calcPr fullCalcOnLoad="1"/>"""))
+        assertTrue(outcome.warnings.toString(), outcome.warnings.any { it.contains("重新计算") })
+    }
+
+    @Test
+    fun `overwriting the origin of a shared formula is refused unless the whole group goes`() {
+        val source = xlsxXml(sheetOf(
+            """<row r="1"><c r="B1"><f t="shared" ref="B1:B2" si="0">A1*2</f><v>2</v></c></row><row r="2"><c r="B2"><f t="shared" si="0"/><v>4</v></c></row>""",
+        ))
+        assertThrows(IllegalArgumentException::class.java) {
+            OoxmlEditor.editXlsx(source, ops("""[{"op":"set_cell","cell":"B1","value":"9"}]"""))
+        }
+        OoxmlEditor.editXlsx(source, ops("""[{"op":"set_cell","cell":"B2","value":"9"}]"""))
+        OoxmlEditor.editXlsx(source, ops("""[{"op":"clear_range","range":"B1:B2"}]"""))
+        // 从上到下逐格改写整组：中途缺起点，最终结果合法。
+        assertEquals(2, OoxmlEditor.editXlsx(source, ops("""[{"op":"set_cell","cell":"B1","value":"8"},{"op":"set_cell","cell":"B2","value":"9"}]""")).applied)
+    }
+
+    @Test
+    fun `deleting the only paragraph of a cell or one that ends a section keeps the file valid`() {
+        val source = docxXml(
+            "<w:tbl><w:tr><w:tc><w:tcPr/><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc>" +
+                "<w:tc><w:p><w:r><w:t>乙</w:t></w:r></w:p><w:p><w:r><w:t>丙</w:t></w:r></w:p></w:tc></w:tr></w:tbl>" +
+                "<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>丁</w:t></w:r></w:p>",
+        )
+        fun delete(index: Int) = documentXml(OoxmlEditor.editDocx(source, ops("""[{"op":"delete_paragraph","index":$index}]""")).bytes)
+        assertTrue(delete(0), delete(0).contains("<w:tc><w:tcPr/><w:p></w:p></w:tc>"))
+        assertTrue(delete(2), delete(2).contains("乙</w:t></w:r></w:p></w:tc>"))
+        assertTrue(delete(3), delete(3).contains("<w:p><w:pPr><w:sectPr/></w:pPr></w:p>"))
+    }
+
+    @Test
+    fun `replace inside one run keeps images and formatting around it`() {
+        val source = docxXml("""<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>合同甲方</w:t></w:r><w:r><w:drawing/></w:r><w:r><w:t>乙方</w:t></w:r></w:p>""")
+        val inRun = OoxmlEditor.editDocx(source, ops("""[{"op":"replace","find":"甲方","replace":"A & B"}]"""))
+        assertTrue(documentXml(inRun.bytes), documentXml(inRun.bytes).contains("<w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">合同A &amp; B</w:t></w:r><w:r><w:drawing/>"))
+        assertTrue(inRun.warnings.isEmpty())
+        // 命中跨越两个 run 时只能重写整段，丢掉图片必须告知。
+        val acrossRuns = OoxmlEditor.editDocx(source, ops("""[{"op":"replace","find":"方乙","replace":"-"}]"""))
+        assertEquals(1, acrossRuns.applied)
+        assertEquals(1, acrossRuns.warnings.size)
+    }
+
+    /** openpyxl 把 r 前缀声明在每个 sheet 元素上，根元素没有。 */
+    @Test
+    fun `inserted sheet is well formed when the root does not declare the r prefix`() {
+        val source = xlsxXml(sheetOf(""), """<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="A" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+        val workbook = OoxmlEditor.zipEntries(OoxmlEditor.editXlsx(source, ops("""[{"op":"insert_sheet","name":"B"}]""")).bytes)["xl/workbook.xml"]!!
+        val parser = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }.newDocumentBuilder()
+        assertEquals(2, parser.parse(workbook.inputStream()).getElementsByTagName("sheet").length)
+    }
+
+    @Test
+    fun `sheet names are made valid and unique`() {
+        val out = ByteArrayOutputStream()
+        OoxmlEditor.writeXlsx("Sheet: 收入/支出\n1\nSheet: 收入:支出\n2", out)
+        assertEquals(listOf("收入_支出", "收入_支出 (2)"), OoxmlEditor.inspectXlsx(out.toByteArray()).sheets.map { it.name })
+        val inserted = OoxmlEditor.editXlsx(xlsxShared(), ops("""[{"op":"insert_sheet","name":"2024/01"},{"op":"append_row","sheet":"2024/01","values":["x"]}]"""))
+        assertEquals("2024_01", OoxmlEditor.inspectXlsx(inserted.bytes).sheets.last().name)
+        assertEquals(1, inserted.warnings.size)
+    }
+
+    @Test
+    fun `shared strings are decoded once and cannot expand without limit`() {
+        fun shared(text: String, cells: Int): ByteArray {
+            val parts = OoxmlEditor.zipEntries(xlsxXml(sheetOf((1..cells).joinToString("") { """<row r="$it"><c r="A$it" t="s"><v>0</v></c></row>""" }))).toMutableMap()
+            parts["xl/sharedStrings.xml"] = "<sst><si><t>$text</t></si></sst>".toByteArray()
+            return ByteArrayOutputStream().also { OoxmlEditor.zipBytes(it, parts) }.toByteArray()
+        }
+        assertTrue(OoxmlEditor.extractXlsxText(shared("&amp;#65;", 1)).endsWith("&#65;"))
+        assertThrows(IllegalStateException::class.java) { OoxmlEditor.extractXlsxText(shared("x".repeat(100_000), 5_000)) }
     }
 }
