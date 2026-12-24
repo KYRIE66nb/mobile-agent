@@ -2,20 +2,20 @@ package xyz.chouxuewei.mobile_agent.device.recipe
 
 import xyz.chouxuewei.mobile_agent.core.localizedText
 import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
-import android.graphics.Path
 import android.graphics.Rect
-import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import xyz.chouxuewei.mobile_agent.core.AgentLog
 import xyz.chouxuewei.mobile_agent.core.Recipe
 import xyz.chouxuewei.mobile_agent.core.RecipeAction
@@ -27,8 +27,7 @@ import xyz.chouxuewei.mobile_agent.device.accessibility.AgentAccessibilityServic
 import xyz.chouxuewei.mobile_agent.device.accessibility.clickableSelfOrAncestor
 import xyz.chouxuewei.mobile_agent.device.accessibility.collectVisibleNodes
 import xyz.chouxuewei.mobile_agent.device.accessibility.nodeMatchesAny
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import xyz.chouxuewei.mobile_agent.device.accessibility.recycleWindow
 
 /**
  * 操作模板引擎：把常用 App 流程固化为确定性步骤在主屏前台执行，
@@ -71,6 +70,11 @@ object RecipeEngine : RecipeController {
     override suspend fun runRecipe(recipeId: String, params: Map<String, String>): List<String> {
         val recipe = _state.value.firstOrNull { it.id == recipeId }
             ?: throw IllegalArgumentException(localizedText("找不到这个模板", "No such recipe."))
+        // 缺参数时占位符会原样留在步骤里，“{message}” 这样的字样会被当成正文发给联系人。
+        val missing = recipe.params.filterNot(params::containsKey)
+        require(missing.isEmpty()) {
+            localizedText("缺少模板参数：${missing.joinToString()}", "Missing recipe parameters: ${missing.joinToString()}")
+        }
         return run(recipe, params)
     }
 
@@ -97,11 +101,10 @@ object RecipeEngine : RecipeController {
             val resolved = resolve(step, params)
             try {
                 executeStep(service, resolved)
-            } catch (error: RecipeStepException) {
-                if (step.optional) {
-                    log += "步骤 ${index + 1} 跳过（可选）：${error.message}"
-                } else throw RecipeStepException(index, error.message ?: localizedText("步骤失败", "Step failed"))
-            } catch (error: Throwable) {
+            } catch (cancelled: CancellationException) {
+                // 停止任务不是步骤失败；吞掉它会让可选步骤被跳过、后面的点击和输入继续执行。
+                throw cancelled
+            } catch (error: Exception) {
                 if (step.optional) {
                     log += "步骤 ${index + 1} 跳过（可选）：${error.message}"
                 } else throw RecipeStepException(index, error.message ?: localizedText("步骤失败", "Step failed"))
@@ -132,27 +135,24 @@ object RecipeEngine : RecipeController {
                 nodes.any { nodeMatchesAny(it, step.texts) }
             }
             RecipeAction.TAP_TEXT -> waitFor(service, step) { nodes ->
-                nodes.firstOrNull { nodeMatchesAny(it, step.texts) }
-                    ?.let { clickableSelfOrAncestor(it, nodes) }
-                    ?.let { hit ->
-                        if (!hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                            tapAt(service, hit)
-                        }
-                        true
-                    } ?: false
+                // 同一文字常先出现在标题里，再出现在按钮上；逐个尝试，直到找到能点的那个。
+                val hit = nodes.filter { nodeMatchesAny(it, step.texts) }
+                    .firstNotNullOfOrNull { clickableSelfOrAncestor(it, nodes) } ?: return@waitFor false
+                if (!hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) tapAt(service, hit)
+                true
             }
-            RecipeAction.INPUT_TEXT -> {
-                val target = editableNode(service)
-                    ?: throw RecipeStepException(-1, localizedText("当前界面没有可编辑输入框", "No editable field on screen."))
-                try {
-                    check(target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, step.text!!.take(2000))
-                    })) { localizedText("目标应用不支持节点文本输入", "The target app does not support node-based text input.") }
-                } finally {
-                    target.recycle()
-                }
+            // 上一步点击后输入框所在的页面通常还没打开，与文本步骤一样按 timeoutMs 等待。
+            RecipeAction.INPUT_TEXT -> waitFor(service, step) { nodes ->
+                val editable = nodes.filter { it.isEditable && it.isEnabled }
+                val target = editable.firstOrNull { it.isFocused } ?: editable.firstOrNull() ?: return@waitFor false
+                check(target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, step.text!!.take(2000))
+                })) { localizedText("目标应用不支持节点文本输入", "The target app does not support node-based text input.") }
+                true
             }
-            RecipeAction.BACK -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            RecipeAction.BACK -> check(service.globalAction(AccessibilityService.GLOBAL_ACTION_BACK)) {
+                localizedText("返回动作被系统拒绝", "The Back action was rejected.")
+            }
             RecipeAction.SLEEP -> delay(step.timeoutMs)
         }
     }
@@ -162,78 +162,37 @@ object RecipeEngine : RecipeController {
         service: AgentAccessibilityService,
         step: RecipeStep,
         predicate: suspend (MutableList<AccessibilityNodeInfo>) -> Boolean,
-    ) {
+    ) = withContext(Dispatchers.Default) {
         val deadline = SystemClock.uptimeMillis() + step.timeoutMs
         do {
             val windows = service.windows
-            var matched = false
             for (window in windows) {
                 val root = window.root
                 window.recycle()
                 if (root == null) continue
+                val nodes = mutableListOf<AccessibilityNodeInfo>()
                 try {
-                    val nodes = mutableListOf<AccessibilityNodeInfo>()
-                    try {
-                        collectVisibleNodes(root, nodes, 400)
-                        if (predicate(nodes)) { matched = true; break }
-                    } finally {
-                        nodes.forEach { it.recycle() }
-                    }
+                    // 悬浮助手会显示用户的原话，其中往往正好包含要查找的文字，不能在自己的窗口里匹配。
+                    if (root.packageName?.toString() == service.packageName) continue
+                    collectVisibleNodes(root, nodes, 400)
+                    if (predicate(nodes)) return@withContext
                 } finally {
-                    root.recycle()
+                    recycleWindow(root, nodes)
                 }
             }
-            if (matched) return
             currentCoroutineContext().ensureActive()
             delay(300)
         } while (SystemClock.uptimeMillis() < deadline)
-        throw RecipeStepException(-1, localizedText("等待超时：${step.texts.firstOrNull() ?: step.action.name}", "Timed out waiting for: ${step.texts.firstOrNull() ?: step.action.name}"))
-    }
-
-    private fun editableNode(service: AgentAccessibilityService): AccessibilityNodeInfo? {
-        val windows = service.windows ?: return null
-        for (window in windows) {
-            val root = window.root
-            window.recycle()
-            if (root == null) continue
-            try {
-                val nodes = mutableListOf<AccessibilityNodeInfo>()
-                collectVisibleNodes(root, nodes, 400)
-                val editable = nodes.firstOrNull { it.isEditable && it.isEnabled }
-                if (editable != null) {
-                    // 返回的节点交给调用方回收，其余统一释放。
-                    nodes.filter { it !== editable }.forEach { it.recycle() }
-                    return editable
-                }
-                nodes.forEach { it.recycle() }
-            } finally {
-                root.recycle()
-            }
-        }
-        return null
+        throw RecipeStepException(-1, when (step.action) {
+            RecipeAction.INPUT_TEXT -> localizedText("当前界面没有可编辑输入框", "No editable field on screen.")
+            else -> localizedText("等待超时：${step.texts.firstOrNull()}", "Timed out waiting for: ${step.texts.firstOrNull()}")
+        })
     }
 
     /** 节点不可点击时按边界中心注入点击手势兜底。 */
     private suspend fun tapAt(service: AgentAccessibilityService, node: AccessibilityNodeInfo) {
         val bounds = Rect().also(node::getBoundsInScreen)
-        val path = Path().apply { moveTo(bounds.centerX().toFloat(), bounds.centerY().toFloat()) }
-        val builder = GestureDescription.Builder()
-        if (Build.VERSION.SDK_INT >= 30) builder.setDisplayId(android.view.Display.DEFAULT_DISPLAY)
-        builder.addStroke(GestureDescription.StrokeDescription(path, 0, 60))
-        suspendCancellableCoroutine { continuation ->
-            val accepted = service.dispatchGesture(builder.build(), object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (continuation.isActive) continuation.resume(Unit)
-                }
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    if (continuation.isActive) continuation.resumeWithException(
-                        RecipeStepException(-1, localizedText("系统取消了点击手势", "The system cancelled the tap gesture.")))
-                }
-            }, null)
-            if (!accepted && continuation.isActive) {
-                continuation.resumeWithException(RecipeStepException(-1, localizedText("系统未接受点击手势", "The system rejected the tap gesture.")))
-            }
-        }
+        service.tapAt(Display.DEFAULT_DISPLAY, bounds.centerX(), bounds.centerY(), 60)
     }
 
     private fun describe(step: RecipeStep): String = when (step.action) {

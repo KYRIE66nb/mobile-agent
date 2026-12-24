@@ -22,6 +22,7 @@ import xyz.chouxuewei.mobile_agent.device.accessibility.AgentAccessibilityServic
 import xyz.chouxuewei.mobile_agent.device.accessibility.clickableSelfOrAncestor
 import xyz.chouxuewei.mobile_agent.device.accessibility.collectVisibleNodes
 import xyz.chouxuewei.mobile_agent.device.accessibility.nodeMatchesAny
+import xyz.chouxuewei.mobile_agent.device.accessibility.recycleWindow
 
 /**
  * 广告守卫引擎：在无障碍事件流上做毫秒级确定性匹配，代替模型处理转瞬即逝的广告。
@@ -179,41 +180,40 @@ object AdGuardEngine : AdGuardController {
             val root = window.root
             window.recycle()
             if (root == null) continue
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
             try {
                 val pkg = root.packageName?.toString()
                 if (pkg == null || pkg == service.packageName || pkg in SYSTEM_PACKAGES) continue
                 if (breakerOpen(now)) return
-                val nodes = mutableListOf<AccessibilityNodeInfo>()
-                try {
-                    collectVisibleNodes(root, nodes, MAX_NODES_PER_WINDOW)
-                    if (nodes.isEmpty()) continue
-                    val texts = nodes.mapNotNull { it.text?.toString() } +
-                        nodes.mapNotNull { it.contentDescription?.toString() }
-                    for (rule in rules) {
-                        if (rule.packageScope != null && rule.packageScope != pkg) continue
-                        if (!cooldownReady(rule, now)) continue
-                        if (rule.contextTexts.isNotEmpty() &&
-                            !rule.contextTexts.all { ctx -> texts.any { it.contains(ctx, ignoreCase = true) } }) continue
-                        val hit = nodes.firstOrNull { node -> nodeMatchesAny(node, rule.matchTexts) }
-                            ?.let { clickableSelfOrAncestor(it, nodes) } ?: continue
-                        val signature = nodeSignature(hit)
-                        if (signature != null && nodeSignatures[signature]?.let { now - it < NODE_DEDUP_MS } == true) continue
-                        if (signature != null) nodeSignatures[signature] = now
-                        if (hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                            markFired(rule)
-                            recordEvent(rule, pkg, localizedText("点击「${nodeLabel(hit)}」", "Tapped \"${nodeLabel(hit)}\""))
-                            if (_state.value.showToast) {
-                                Toast.makeText(service.applicationContext,
-                                    localizedText("已拦截：${rule.name}", "Blocked: ${rule.name}"), Toast.LENGTH_SHORT).show()
-                            }
-                            return
+                // 先按应用和冷却筛掉无关规则；否则任何应用刷新界面都要在主线程遍历整棵节点树。
+                val candidates = rules.filter {
+                    (it.packageScope == null || it.packageScope == pkg) && cooldownReady(it, now)
+                }
+                if (candidates.isEmpty()) continue
+                collectVisibleNodes(root, nodes, MAX_NODES_PER_WINDOW)
+                if (nodes.isEmpty()) continue
+                val texts = nodes.mapNotNull { it.text?.toString() } +
+                    nodes.mapNotNull { it.contentDescription?.toString() }
+                for (rule in candidates) {
+                    if (rule.contextTexts.isNotEmpty() &&
+                        !rule.contextTexts.all { ctx -> texts.any { it.contains(ctx, ignoreCase = true) } }) continue
+                    val hit = nodes.firstOrNull { node -> nodeMatchesAny(node, rule.matchTexts) }
+                        ?.let { clickableSelfOrAncestor(it, nodes) } ?: continue
+                    val signature = nodeSignature(hit)
+                    if (signature != null && nodeSignatures[signature]?.let { now - it < NODE_DEDUP_MS } == true) continue
+                    if (signature != null) nodeSignatures[signature] = now
+                    if (hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        markFired(rule)
+                        recordEvent(rule, pkg, localizedText("点击「${nodeLabel(hit)}」", "Tapped \"${nodeLabel(hit)}\""))
+                        if (_state.value.showToast) {
+                            Toast.makeText(service.applicationContext,
+                                localizedText("已拦截：${rule.name}", "Blocked: ${rule.name}"), Toast.LENGTH_SHORT).show()
                         }
+                        return
                     }
-                } finally {
-                    nodes.forEach { it.recycle() }
                 }
             } finally {
-                root.recycle()
+                recycleWindow(root, nodes)
             }
         }
     }
