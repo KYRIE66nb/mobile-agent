@@ -1,5 +1,7 @@
 package xyz.chouxuewei.mobile_agent.core
 
+import kotlinx.coroutines.CancellationException
+
 /**
  * 把可能来自网络、模型或工具实现的异常转换为用户能理解的说明。
  * 原始异常仍可由调用方写入诊断日志，聊天界面只展示影响和可执行的下一步。
@@ -86,4 +88,7 @@ fun userFacingMessage(
 fun userFacingMessage(
     error: Throwable,
     fallback: String = localizedText("操作未完成，请重试", "The operation was not completed. Please try again."),
-): String = userFacingMessage(error.message, fallback)
+): String =
+    // 协程超时与取消的原始文案是英文内部信息（如 "Timed out waiting for 60000 ms"），不能直接展示。
+    if (error is CancellationException) localizedText("操作超时或被中断，请稍后重试", "The operation timed out or was interrupted. Please try again later.")
+    else userFacingMessage(error.message, fallback)

@@ -121,6 +121,9 @@ interface ConversationStore {
         reasoningEffort: String? = null,
     )
     suspend fun messages(id: String): List<Message>
+    /** 队首待处理消息；存储实现可直接查询，避免为判断“是否还有排队”而载入整段历史。 */
+    suspend fun nextQueuedMessage(id: String): Message? =
+        messages(id).firstOrNull { it.status == MessageStatus.QUEUED }
     suspend fun enqueue(id: String, text: String, attachments: List<AttachmentRef>): Message
     suspend fun beginRun(id: String, triggerId: String, model: String): Run
     suspend fun setRunModel(run: Run, model: String)

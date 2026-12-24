@@ -266,4 +266,43 @@ class FastPathIntegrationTest {
             assertEquals(2, modelCalls) // 规划 + 收尾，回退不挂死
         } finally { scope.cancel() }
     }
+
+    /** 一次执行里可以多次声明导航目标；后一次不得覆盖前一次的记录，规划器也只能看到最新界面。 */
+    @Test fun repeatedEngagementsKeepEveryRecordAndOnlyTheLatestObservation() = runtimeTest { scope ->
+        val observations = java.util.concurrent.atomic.AtomicInteger()
+        val device = FakeToolProvider(listOf(
+            fakeTool("device_observe").copy(resultLifetime = ToolResultLifetime.SINGLE_MODEL_STEP),
+            fakeTool("device_action", ToolSideEffect.EXTERNAL_WRITE),
+        )) { call ->
+            if (call.toolId == "device_action") ToolResult("""{"ok":true}""", "done")
+            else observations.incrementAndGet().let { n ->
+                ToolResult(
+                    content = """{"screen":"screen-$n"}""", summary = "observed",
+                    images = listOf(ChatImage("screen-$n.png", "image/png", byteArrayOf(n.toByte()), 1, 1)),
+                    ephemeral = ephemeralJson.asJsonObject(),
+                )
+            }
+        }
+        val store = RecordingConversationStore()
+        val gateway = ScriptedGateway { index, _ ->
+            if (index < 2) callTool("device_observe", """{"session_id":"s1","navigation_goal":"打开设置页"}""") else say("完成")
+        }
+        val decisions = RecordingProvider(mutableListOf(
+            accepted("c1"), accepted("goal_met"), accepted("c1"), accepted("goal_met"),
+        ))
+        val runtime = ChatRuntime(
+            store, { connectionTo(gateway) }, scope,
+            tools = ToolRegistry(listOf(device)), toolPermissions = fullAccess,
+            fastPath = FastPathSupport(settings = { snapshot() }, resolveProvider = { decisions }),
+        )
+        runtime.send("c", "打开设置页", emptyList()); runtime.awaitIdle()
+
+        // 每次介入各产生一次 action 与一次 observe；加上模型发起的两次 observe 共六条记录。
+        assertEquals(6, store.toolRecords.size)
+        assertEquals(4, store.toolRecords.count { it.id.contains(":fp:") })
+        // 快路径结束后屏幕已变化：旧节点和旧截图都不能再出现在规划请求里。
+        val planner = gateway.requests[1].messages
+        assertEquals(listOf("screen-2"), Regex("screen-\\d").findAll(planner.joinToString { it.content }).map { it.value }.toList())
+        assertEquals(listOf(2), planner.flatMap(ChatTurn::images).map { it.bytes.single().toInt() })
+    }
 }

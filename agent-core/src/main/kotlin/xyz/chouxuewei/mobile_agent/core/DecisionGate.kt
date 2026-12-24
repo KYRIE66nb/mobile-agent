@@ -1,6 +1,7 @@
 package xyz.chouxuewei.mobile_agent.core
 
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 
@@ -44,12 +45,12 @@ class LlmDecisionGate(
     private val timeoutMs: Long = 20_000,
 ) : DecisionGate {
 
-    override suspend fun gate(request: GateRequest): GateVerdict = runCatching {
+    override suspend fun gate(request: GateRequest): GateVerdict = try {
         withTimeout(timeoutMs) { decide(request) }
-    }.getOrElse {
-        // 取消是协程生命周期信号，必须向上传播而不是降级成 Confirm。
-        if (it is CancellationException) throw it
-        AgentLog.w("DecisionGate") { "gate check fell back to confirm: ${it.message}" }
+    } catch (error: Exception) {
+        // 只有执行本身被取消才向上传播；裁决超时抛出的也是取消异常，必须降级成 Confirm 而不是结束整个任务。
+        currentCoroutineContext().ensureActive()
+        AgentLog.w("DecisionGate") { "gate check fell back to confirm: ${error.javaClass.simpleName}" }
         GateVerdict.Confirm(localizedText("安全检查未完成，需要你确认", "The safety check did not finish. Your confirmation is required."))
     }
 
@@ -116,7 +117,8 @@ Arguments summary: ${request.argumentsSummary.take(500)}""",
             }
             // 模型没按 JSON 输出时：接受开头裸裁决词或 decision: xxx 形式；拿不准仍降级 Confirm。
             val loose = LOOSE_DECISION.find(text)?.groupValues?.get(1)?.lowercase()
-            AgentLog.w("DecisionGate") { "unparseable verdict raw=${text.take(160)}" }
+            // 裁决原文可能复述用户请求，日志只记长度。
+            AgentLog.w("DecisionGate") { "unparseable verdict chars=${text.length}" }
             return when (loose) {
                 "allow" -> GateVerdict.Allow
                 "block" -> GateVerdict.Block(

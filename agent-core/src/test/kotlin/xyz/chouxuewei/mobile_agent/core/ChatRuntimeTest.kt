@@ -32,7 +32,7 @@ class ChatRuntimeTest {
             runtime.send("c","停止之后补充",emptyList())
             assertEquals(1,memory.runs.size)
             release.complete(Unit)
-            // active 清空早于 beginRun 落库，直接等第二条 run 完成。
+            // 停止后的补充由同一会话直接接续，active 不会中途清空；以第二条 run 落成终态为准。
             withTimeout(5000) { while(memory.runs.size<2 || memory.runs.last().status==RunStatus.GENERATING) yield() }
             assertEquals(2,memory.runs.size); assertEquals(RunStatus.SUCCEEDED,memory.runs.last().status)
         } finally { release.complete(Unit); scope.cancel() }
@@ -52,7 +52,7 @@ class ChatRuntimeTest {
             runtime.send("c","第一条",emptyList()); withTimeout(5000) { started.await() }
             runtime.send("c","补充",emptyList()); assertTrue(store.history.any { it.status==MessageStatus.QUEUED })
             runtime.stop("c")
-            // 仅等 active 清空有竞态：下一轮可能还没 startLocked。等运行落库完成再断言。
+            // 等第二条 run 落成终态再断言。
             withTimeout(5000) { while(store.runs.size<2 || store.runs.last().status==RunStatus.GENERATING) yield() }
             assertEquals(listOf("第一条","部分中文","补充","收到补充"),store.history.map { it.text })
             assertEquals(MessageStatus.CANCELLED,store.history[1].status)
