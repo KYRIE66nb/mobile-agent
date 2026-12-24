@@ -180,7 +180,14 @@ sealed interface ModelEvent {
     data class ToolCall(val call: RequestedToolCall) : ModelEvent
     data class Completed(val reason: String) : ModelEvent
     /** contextOverflow=true 表示服务端明确判定请求超出上下文窗口，运行时可压缩后重试而非直接判死。 */
-    data class Error(val message: String, val contextOverflow: Boolean = false) : ModelEvent
+    data class Error(
+        val message: String,
+        val contextOverflow: Boolean = false,
+        /** 网关已知的瞬时性判断；null 表示未知，由重试层按状态码和文案推断。 */
+        val retryable: Boolean? = null,
+        /** 服务端 Retry-After 要求的最短等待。 */
+        val retryAfterMillis: Long? = null,
+    ) : ModelEvent
 }
 fun interface ChatModelGateway { fun stream(request: ChatRequest): Flow<ModelEvent> }
 
