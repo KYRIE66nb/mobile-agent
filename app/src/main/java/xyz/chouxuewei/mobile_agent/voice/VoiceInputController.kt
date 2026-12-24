@@ -1,6 +1,7 @@
 package xyz.chouxuewei.mobile_agent.voice
 
 import xyz.chouxuewei.mobile_agent.core.localizedText
+import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -68,6 +69,8 @@ class VoiceInputController(
     @Volatile private var capturing = false
     private var recordingStartedAt = 0L
 
+    // 调用方先申请录音权限；期间被用户收回时构造会抛异常或得到未初始化的实例，都会变成失败结果。
+    @SuppressLint("MissingPermission")
     fun start(target: VoiceInputTarget): Result<Unit> = runCatching {
         check(_state.value is VoiceInputState.Idle || _state.value is VoiceInputState.Failed) {
             localizedText("已有语音输入正在处理", "Another voice input is already being processed.")

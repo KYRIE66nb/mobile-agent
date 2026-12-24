@@ -7,6 +7,7 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.CancellationException
@@ -104,6 +105,7 @@ class AccessibilityFrameSource(
     }
 
     private fun findGameWindow(): AccessibilityWindowTarget? {
+        if (Build.VERSION.SDK_INT < 30) return null
         val windows = svc.windowsOnAllDisplays.get(displayId).orEmpty()
         return try {
             windows.firstNotNullOfOrNull { window ->

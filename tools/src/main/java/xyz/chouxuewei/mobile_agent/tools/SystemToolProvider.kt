@@ -3,6 +3,7 @@ package xyz.chouxuewei.mobile_agent.tools
 import xyz.chouxuewei.mobile_agent.core.localizedText
 import android.app.ActivityManager
 import android.app.AppOpsManager
+import android.annotation.SuppressLint
 import android.app.usage.StorageStatsManager
 import android.content.Context
 import android.content.Intent
@@ -12,7 +13,9 @@ import android.os.Build
 import android.os.Process
 import android.provider.Settings
 import android.view.Surface
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import xyz.chouxuewei.mobile_agent.core.*
 
@@ -322,8 +325,8 @@ class SystemToolProvider(context: Context, private val device: DeviceGateway? = 
     }
 
     private fun storageStats(args: JsonObject): ToolResult {
-        check(Build.VERSION.SDK_INT >= 26) {
-            localizedText("查询存储占用需要 Android 8.0 或更高版本", "Storage stats require Android 8.0 or later.")
+        if (Build.VERSION.SDK_INT < 26) {
+            throw IllegalStateException(localizedText("查询存储占用需要 Android 8.0 或更高版本", "Storage stats require Android 8.0 or later."))
         }
         val packageName = args["package_name"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
         val top = args["top"]?.jsonPrimitive?.intOrNull?.coerceIn(1, 50)
@@ -333,6 +336,7 @@ class SystemToolProvider(context: Context, private val device: DeviceGateway? = 
         // 只有查询别的应用才需要用量访问权限；查本应用始终可用。
         if (packageName != null || top != null) checkUsageAccess()
         val manager = checkNotNull(appContext.getSystemService(StorageStatsManager::class.java))
+        @RequiresApi(26)
         fun statsJson(pkg: String) = runCatching {
             val info = appContext.packageManager.getApplicationInfo(pkg, 0)
             val stats = manager.queryStatsForPackage(info.storageUuid, pkg, Process.myUserHandle())
@@ -415,6 +419,8 @@ class SystemToolProvider(context: Context, private val device: DeviceGateway? = 
     private fun deepSize(file: java.io.File): Long =
         if (file.isFile) file.length() else file.listFiles()?.sumOf(::deepSize) ?: 0L
 
+    // 权限声明在应用模块的清单里，库模块的检查看不到。
+    @SuppressLint("MissingPermission")
     private suspend fun freeMemory(args: JsonObject): ToolResult {
         val manager = checkNotNull(appContext.getSystemService(ActivityManager::class.java))
         val packageName = args["package_name"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
@@ -480,7 +486,12 @@ class SystemToolProvider(context: Context, private val device: DeviceGateway? = 
         requireAllowedShellCommand(command)
         val gateway = device
             ?: error(localizedText("设备通道不可用", "The device channel is unavailable."))
-        return when (val result = gateway.shell(command)) {
+        val result = withTimeoutOrNull(timeout) { gateway.shell(command) }
+            ?: error(localizedText(
+                "命令在 $timeout 毫秒内没有结束，已停止等待；如果手机上正显示 Root 或 Shizuku 授权弹窗，请先处理再重试",
+                "The command did not finish within $timeout ms and was abandoned. If a Root or Shizuku prompt is showing on the phone, answer it first and retry.",
+            ))
+        return when (result) {
             is DeviceResult.Success -> {
                 val out = result.value
                 ToolResult(
