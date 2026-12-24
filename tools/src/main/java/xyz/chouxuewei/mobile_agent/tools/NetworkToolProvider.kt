@@ -4,6 +4,8 @@ import xyz.chouxuewei.mobile_agent.core.localizedText
 import java.io.IOException
 import java.io.Reader
 import java.net.InetAddress
+import java.net.Proxy
+import java.net.ProxySelector
 import java.net.URI
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -19,6 +21,7 @@ import okhttp3.Callback
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -255,6 +258,35 @@ class NetworkToolProvider(
     private data class ExtractedPage(val title: String, val text: String)
     private enum class UrlValidation { PUBLIC, BLOCKED, DNS_FAILED, INVALID }
 
+    /**
+     * 走系统代理时目标域名由代理解析，PUBLIC_DNS 只见得到代理自己的地址，指向内网的域名会直接放行，因此发出前补查。
+     * 本地解析不出来时放行：代理用户的本地 DNS 常解析不了目标站，代理本身也是用户选定的出口。
+     */
+    internal class ProxiedTargetGuard(
+        private val proxies: ProxySelector?,
+        private val dns: Dns = Dns.SYSTEM,
+    ) : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val url = chain.request().url
+            val proxied = proxies?.select(url.toUri()).orEmpty().any { it.type() != Proxy.Type.DIRECT }
+            if (proxied) {
+                val addresses = try {
+                    dns.lookup(url.host)
+                } catch (_: UnknownHostException) {
+                    emptyList()
+                }
+                if (addresses.any { isPrivateAddress(it) && !isProxyPlaceholder(it) }) throw BlockedNetworkAddressException(url.host)
+            }
+            return chain.proceed(chain.request())
+        }
+
+        /** 代理软件的 fake-ip 模式给所有域名返回 198.18.0.0/15 占位地址，不代表目标在内网。 */
+        private fun isProxyPlaceholder(address: InetAddress): Boolean {
+            val bytes = address.address
+            return bytes.size == 4 && bytes[0].toInt() and 0xff == 198 && bytes[1].toInt() and 0xfe == 18
+        }
+    }
+
     private companion object {
         const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 MobileAgent/1.0"
         const val MAX_REDIRECTS = 5
@@ -280,6 +312,7 @@ class NetworkToolProvider(
         fun publicHttpClient() = OkHttpClient.Builder()
             // 在真正建连时使用已校验的解析结果，避免检查后再次解析产生地址切换。
             .dns(PUBLIC_DNS)
+            .addInterceptor(ProxiedTargetGuard(ProxySelector.getDefault()))
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(45, TimeUnit.SECONDS)
