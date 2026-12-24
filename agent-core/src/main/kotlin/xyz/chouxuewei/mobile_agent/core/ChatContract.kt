@@ -163,7 +163,10 @@ data class ChatTurn(
     val images: List<ChatImage> = emptyList(),
     /** 仅供本地压缩和追溯使用，不发送给模型服务。 */
     val sourceToolCallId: String? = null,
-)
+) {
+    /** 内容不可变，估算值随实例缓存；工具循环每轮都要预算整段上下文，只应为新增内容付出扫描成本。 */
+    internal val estimatedTokens: Long by lazy(LazyThreadSafetyMode.PUBLICATION) { estimateTurn(this) }
+}
 data class ChatRequest(
     val messages: List<ChatTurn>,
     val maxOutputTokens: Int,
