@@ -3,7 +3,9 @@ package xyz.chouxuewei.mobile_agent.update
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -145,8 +147,11 @@ class AppUpdater(private val context: Context) {
             }
         }
 
-    fun canRequestInstalls(): Boolean = context.packageManager.canRequestPackageInstalls()
+    /** 按应用授权安装来源是 Android 8 起的机制；更早版本由系统安装器按全局开关自行提示。 */
+    fun canRequestInstalls(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
 
+    @RequiresApi(Build.VERSION_CODES.O)
     fun unknownSourcesIntent(): Intent = Intent(
         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
         Uri.parse("package:${context.packageName}"),

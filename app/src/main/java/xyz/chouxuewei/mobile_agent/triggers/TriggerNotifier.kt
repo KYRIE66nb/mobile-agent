@@ -19,16 +19,17 @@ import xyz.chouxuewei.mobile_agent.core.localizedText
 class TriggerNotifier(private val context: Context) {
 
     init {
-        val manager = context.getSystemService(NotificationManager::class.java)
-        manager?.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_ID,
-                localizedText("定时任务", "Scheduled tasks"),
-                NotificationManager.IMPORTANCE_DEFAULT,
-            ).apply {
-                description = localizedText("触发器执行结果", "Trigger execution results")
-            }
-        )
+        if (Build.VERSION.SDK_INT >= 26) {
+            context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    localizedText("定时任务", "Scheduled tasks"),
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = localizedText("触发器执行结果", "Trigger execution results")
+                }
+            )
+        }
     }
 
     fun notify(spec: TriggerSpec, succeeded: Boolean, summary: String) {
