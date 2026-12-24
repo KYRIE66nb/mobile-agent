@@ -474,27 +474,10 @@ class SystemToolProvider(context: Context, private val device: DeviceGateway? = 
         else -> 0
     }
 
-    /** 允许以 shell/root 身份执行的首词命令；其余一律拒绝。 */
-    private val shellWhitelist = setOf(
-        "am", "pm", "dumpsys", "settings", "getprop", "input", "cmd", "wm",
-        "content", "appops", "uiautomator", "cat", "ls", "df", "ps", "free",
-        "top", "id", "logcat",
-    )
-
-    /** 拒绝 shell 元字符：白名单针对单条命令，绝不允许拼接逃逸。 */
-    private val shellMetachars = Regex("[;|&<>`]|\n|\\$\\(|\\$\\{")
-
     private suspend fun shellCommand(args: JsonObject): ToolResult {
         val command = required(args, "command").trim()
         val timeout = (args["timeout_ms"]?.jsonPrimitive?.longOrNull ?: 15_000L).coerceIn(1_000, 60_000)
-        require(!shellMetachars.containsMatchIn(command)) {
-            localizedText("命令包含不允许的 shell 元字符（; | & > < ` $()），只能执行单条白名单命令", "The command contains forbidden shell metacharacters (; | & > < ` $()); only a single allow-listed command is allowed.")
-        }
-        val firstToken = command.split(Regex("\\s+")).firstOrNull()?.substringBefore('/')
-            ?: error(localizedText("命令为空", "The command is empty."))
-        require(firstToken in shellWhitelist) {
-            localizedText("命令 $firstToken 不在白名单内", "Command $firstToken is not on the allow-list.")
-        }
+        requireAllowedShellCommand(command)
         val gateway = device
             ?: error(localizedText("设备通道不可用", "The device channel is unavailable."))
         return when (val result = gateway.shell(command)) {
@@ -535,5 +518,27 @@ class SystemToolProvider(context: Context, private val device: DeviceGateway? = 
             "notification_listener", "accessibility", "overlay", "write_settings",
             "app_details", "date_time", "battery_saver", "usage_access",
         )
+    }
+}
+
+/** 允许以 shell/root 身份执行的首词命令；其余一律拒绝。 */
+private val SHELL_WHITELIST = setOf(
+    "am", "pm", "dumpsys", "settings", "getprop", "input", "cmd", "wm",
+    "content", "appops", "uiautomator", "cat", "ls", "df", "ps", "free",
+    "top", "id", "logcat",
+)
+
+/** 拒绝 shell 元字符：白名单针对单条命令，绝不允许拼接逃逸。 */
+private val SHELL_METACHARS = Regex("[;|&<>`]|\n|\\$\\(|\\$\\{")
+
+/** 首词必须与白名单完全一致：含斜杠的写法（如 cat/../x）会被 shell 当成文件路径执行，不是同名命令。 */
+internal fun requireAllowedShellCommand(command: String) {
+    require(!SHELL_METACHARS.containsMatchIn(command)) {
+        localizedText("命令包含不允许的 shell 元字符（; | & > < ` $()），只能执行单条白名单命令", "The command contains forbidden shell metacharacters (; | & > < ` $()); only a single allow-listed command is allowed.")
+    }
+    val name = command.split(Regex("\\s+")).first()
+    require(name.isNotEmpty()) { localizedText("命令为空", "The command is empty.") }
+    require(name in SHELL_WHITELIST) {
+        localizedText("命令 $name 不在白名单内", "Command $name is not on the allow-list.")
     }
 }
