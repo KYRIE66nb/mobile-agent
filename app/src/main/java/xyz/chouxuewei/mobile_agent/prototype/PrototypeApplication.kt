@@ -161,6 +161,7 @@ class PrototypeApplication : Application() {
         require(backend != xyz.chouxuewei.mobile_agent.core.DecisionBackend.NONE) {
             localizedText("尚未选择专用后端", "No dedicated backend is selected")
         }
+        xyz.chouxuewei.mobile_agent.model.resetDecisionBreakers()
         val provider = resolveDecisionProvider(backend) ?: error(
             localizedText(
                 "配置不完整：请检查地址、密钥与出站同意",
