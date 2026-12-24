@@ -43,14 +43,14 @@ object SubstitutionTimerCoordinator {
 
     fun attach(app: PrototypeApplication) {
         this.app = app
+        scope.launch(Dispatchers.IO) { DiagnosticRecorder.purgeLegacyEventFrames(app.filesDir) }
         scope.launch {
             // 设置变化同步状态：用户永久关闭 → DISABLED；校准完成 → Calibrated
             app.substitutionSettings.config.collect { cfg ->
                 if (!cfg.enabled && _state.value != TimerServiceState.DISABLED) {
-                    pendingConsentCode = Activity.RESULT_CANCELED
-                    pendingConsentData = null
+                    dropPendingConsent()
                     transition(LaunchEvent.Disabled)
-                    stopService()
+                    stop()
                 } else if (cfg.calibrated && _state.value == TimerServiceState.NEEDS_CALIBRATION) {
                     transition(LaunchEvent.Calibrated)
                 }
@@ -71,6 +71,8 @@ object SubstitutionTimerCoordinator {
         if (visibleSessionRequested || consentInFlight) return
         scope.launch {
             val cfg = app.substitutionSettings.current()
+            // 读配置期间可能已由另一次可见/手动开始发起授权，挂起前的检查不再有效
+            if (visibleSessionRequested || consentInFlight) return@launch
             if (!cfg.enabled || !cfg.autoStartOnAppOpen) {
                 if (!cfg.enabled) transition(LaunchEvent.Disabled)
                 return@launch
@@ -78,6 +80,7 @@ object SubstitutionTimerCoordinator {
             // 上次授权后服务没能起来（后台拒启动/进程被杀）→ 直接复用暂存令牌重试，不再弹窗
             if (pendingConsentData != null) {
                 visibleSessionRequested = true
+                transition(LaunchEvent.AppOpened)
                 tryStartPendingService()
                 return@launch
             }
@@ -85,13 +88,9 @@ object SubstitutionTimerCoordinator {
                 "onAppVisible state=${_state.value} enabled=${cfg.enabled} auto=${cfg.autoStartOnAppOpen}"
             }
             when (_state.value) {
-                TimerServiceState.DISABLED -> {
-                    transition(LaunchEvent.AppOpened)
-                    visibleSessionRequested = true
-                    requestConsent(app, launcher)
-                }
-                TimerServiceState.NEEDS_PERMISSION -> {
-                    // 上次被拒/取消：本次可见会话只尝试一次
+                // 上次被拒/取消/启动失败：本次可见会话只尝试一次
+                TimerServiceState.DISABLED, TimerServiceState.NEEDS_PERMISSION,
+                TimerServiceState.ERROR -> {
                     visibleSessionRequested = true
                     requestConsent(app, launcher)
                 }
@@ -104,7 +103,13 @@ object SubstitutionTimerCoordinator {
         visibleSessionRequested = false
     }
 
+    /** 界面被划掉时授权框随之消失且不会再有回调；进程若靠无障碍服务存活，不复位就再也发不起授权。 */
+    fun onAppClosed() {
+        consentInFlight = false
+    }
+
     private fun requestConsent(app: PrototypeApplication, launcher: ActivityResultLauncher<Intent>) {
+        transition(LaunchEvent.AppOpened)
         val manager = app.getSystemService(MediaProjectionManager::class.java)
         consentInFlight = true
         runCatching {
@@ -130,8 +135,8 @@ object SubstitutionTimerCoordinator {
         }
     }
 
-    /** 服务完成启动后回掉：令牌已消费，丢弃暂存。 */
-    fun onServiceStarted() {
+    /** 暂存令牌已送达服务（一次性，启动成败都不能再用）或会话被停用：丢弃。 */
+    fun dropPendingConsent() {
         pendingConsentCode = Activity.RESULT_CANCELED
         pendingConsentData = null
     }
@@ -177,14 +182,6 @@ object SubstitutionTimerCoordinator {
         }
     }
 
-    private fun stopService() {
-        val ctx = app ?: return
-        ctx.startService(
-            Intent(ctx, SubstitutionTimerService::class.java)
-                .setAction(SubstitutionTimerService.ACTION_STOP),
-        )
-    }
-
     /** 设置页/通知的手动操作入口。 */
     fun pause() = serviceAction(SubstitutionTimerService.ACTION_PAUSE)
     fun resume() = serviceAction(SubstitutionTimerService.ACTION_RESUME)
@@ -220,10 +217,7 @@ object SubstitutionTimerCoordinator {
         when (_state.value) {
             TimerServiceState.MONITORING, TimerServiceState.WAITING_FOR_GAME,
             TimerServiceState.PAUSED, TimerServiceState.NEEDS_CALIBRATION -> return
-            else -> {
-                transition(LaunchEvent.AppOpened)
-                requestConsent(app, launcher)
-            }
+            else -> requestConsent(app, launcher)
         }
     }
 }

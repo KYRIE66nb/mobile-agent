@@ -8,6 +8,7 @@ import org.junit.Test
 import xyz.chouxuewei.mobile_agent.core.substitution.DotClassifier
 import xyz.chouxuewei.mobile_agent.core.substitution.DotState
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerSide
+import xyz.chouxuewei.mobile_agent.core.substitution.cellSampleRect
 import xyz.chouxuewei.mobile_agent.device.capture.FrameAccess
 
 private class FakeAccess(
@@ -17,12 +18,14 @@ private class FakeAccess(
     override val height: Int = 1080,
 ) : FrameAccess {
     val sampledBuckets = mutableListOf<Int>()
+    val sampledRects = mutableListOf<List<Int>>()
     override fun contains(l: Int, t: Int, r: Int, b: Int): Boolean =
         l >= bounds[0] && t >= bounds[1] && r <= bounds[2] && b <= bounds[3] && r > l && b > t
     override fun sample(l: Int, t: Int, r: Int, b: Int, grid: Int): IntArray {
         if (!contains(l, t, r, b)) return IntArray(0)
         sampledBuckets += (l / 100) * 100
-        return pixels[(l / 100) * 100] ?: IntArray(grid * grid) { 0xFF14141A.toInt() }
+        sampledRects += listOf(l, t, r, b)
+        return pixels[(l / 100) * 100] ?: IntArray(grid * grid) { 0xFF192F5A.toInt() }
     }
     override fun crop(l: Int, t: Int, r: Int, b: Int): Bitmap? = null
     override fun snapshot(targetWidth: Int): Bitmap = throw UnsupportedOperationException()
@@ -33,7 +36,7 @@ class DotRowCountingTest {
         List(count) { i -> intArrayOf(x0 + w * i, 100, x0 + w * (i + 1), 140) }
 
     private val lit = IntArray(49) { 0xFFF0AA32.toInt() }
-    private val dark = IntArray(49) { 0xFF14141A.toInt() }
+    private val dark = IntArray(49) { 0xFF192F5A.toInt() }
     private val L = DotState.LIT
     private val E = DotState.EMPTY
     private val U = DotState.UNKNOWN
@@ -75,5 +78,11 @@ class DotRowCountingTest {
         )
         assertEquals(listOf(L, U, L, E), got)
         assertTrue(200 !in access.sampledBuckets)
+    }
+
+    @Test fun `samples the shared centred rect that calibration preview draws`() {
+        val access = FakeAccess(emptyMap())
+        DotRowCounting.readCells(access, cells(count = 1), DotClassifier(), TimerSide.SELF, 7, 0.6f)
+        assertEquals(listOf(cellSampleRect(cells(count = 1).single(), 0.6f, 7).toList()), access.sampledRects)
     }
 }

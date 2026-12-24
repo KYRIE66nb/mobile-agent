@@ -27,11 +27,11 @@ class ConversationBackupTest {
             ),
         ),
         runs = listOf(
-            RunEntity("r1", "c1", "m1", "m2", "COMPLETE", "glm-4.6", 1500L, 1600L, null),
+            RunEntity("r1", "c1", "m1", "m2", "SUCCEEDED", "glm-4.6", 1500L, 1600L, null),
         ),
         toolCalls = listOf(
             ToolCallEntity("t1", "c1", "r1", "m2", "file_read", "{\"path\":\"a\"}",
-                "COMPLETE", "result", "摘要", null, 1550L, 1560L),
+                "SUCCEEDED", "result", "摘要", null, 1550L, 1560L),
         ),
         snapshots = listOf(
             SnapshotEntity("s1", "c1", 3, "{\"m1\":1}", "总结", "glm-4.6", 8000, 300, 1700L, 1),
@@ -41,6 +41,16 @@ class ConversationBackupTest {
     @Test fun `encode decode roundtrip preserves every entity field`() {
         val restored = ConversationBackup.decode(ConversationBackup.encode(bundle()))
         assertEquals(bundle(), restored)
+    }
+
+    @Test fun `decode drops rows whose role or status is unknown`() {
+        val source = bundle()
+        val restored = ConversationBackup.decode(ConversationBackup.encode(source.copy(
+            messages = listOf(source.messages[0].copy(role = "SYSTEM"), source.messages[1]),
+            toolCalls = listOf(source.toolCalls[0].copy(status = "DONE")),
+        )))
+        assertEquals(listOf("m2"), restored.messages.map { it.id })
+        assertTrue(restored.toolCalls.isEmpty())
     }
 
     @Test fun `decode rejects foreign json`() {

@@ -121,6 +121,9 @@ interface ConversationStore {
         reasoningEffort: String? = null,
     )
     suspend fun messages(id: String): List<Message>
+    /** 队首待处理消息；存储实现可直接查询，避免为判断“是否还有排队”而载入整段历史。 */
+    suspend fun nextQueuedMessage(id: String): Message? =
+        messages(id).firstOrNull { it.status == MessageStatus.QUEUED }
     suspend fun enqueue(id: String, text: String, attachments: List<AttachmentRef>): Message
     suspend fun beginRun(id: String, triggerId: String, model: String): Run
     suspend fun setRunModel(run: Run, model: String)
@@ -163,7 +166,10 @@ data class ChatTurn(
     val images: List<ChatImage> = emptyList(),
     /** 仅供本地压缩和追溯使用，不发送给模型服务。 */
     val sourceToolCallId: String? = null,
-)
+) {
+    /** 内容不可变，估算值随实例缓存；工具循环每轮都要预算整段上下文，只应为新增内容付出扫描成本。 */
+    internal val estimatedTokens: Long by lazy(LazyThreadSafetyMode.PUBLICATION) { estimateTurn(this) }
+}
 data class ChatRequest(
     val messages: List<ChatTurn>,
     val maxOutputTokens: Int,
@@ -177,7 +183,14 @@ sealed interface ModelEvent {
     data class ToolCall(val call: RequestedToolCall) : ModelEvent
     data class Completed(val reason: String) : ModelEvent
     /** contextOverflow=true 表示服务端明确判定请求超出上下文窗口，运行时可压缩后重试而非直接判死。 */
-    data class Error(val message: String, val contextOverflow: Boolean = false) : ModelEvent
+    data class Error(
+        val message: String,
+        val contextOverflow: Boolean = false,
+        /** 网关已知的瞬时性判断；null 表示未知，由重试层按状态码和文案推断。 */
+        val retryable: Boolean? = null,
+        /** 服务端 Retry-After 要求的最短等待。 */
+        val retryAfterMillis: Long? = null,
+    ) : ModelEvent
 }
 fun interface ChatModelGateway { fun stream(request: ChatRequest): Flow<ModelEvent> }
 

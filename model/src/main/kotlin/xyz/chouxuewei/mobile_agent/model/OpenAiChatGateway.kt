@@ -2,7 +2,11 @@ package xyz.chouxuewei.mobile_agent.model
 
 import xyz.chouxuewei.mobile_agent.core.localizedText
 import java.io.IOException
+import java.net.UnknownServiceException
+import java.security.cert.CertificateException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -12,6 +16,8 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,7 +34,7 @@ class OpenAiChatGateway(
     private val config: ModelConfig,
     private val client: OkHttpClient,
 ) : ChatModelGateway {
-    constructor(config: ModelConfig) : this(config, streamingChatHttpClient())
+    constructor(config: ModelConfig) : this(config, sharedStreamingClient)
 
     override fun stream(request: ChatRequest): Flow<ModelEvent> = callbackFlow {
         val model = config.model?.takeIf { it.isNotBlank() }
@@ -140,7 +146,7 @@ class OpenAiChatGateway(
         val payloadText = payload.toString()
         val requestStartedAt = System.currentTimeMillis()
         AgentLog.i("Model") {
-            "request_start model=$model messages=${request.messages.size} tools=${request.tools} images=${request.messages.sumOf { it.images.size }} payload_bytes=${payloadText.toByteArray().size} max_output=${request.maxOutputTokens}"
+            "request_start model=$model messages=${request.messages.size} tools=${request.tools.size} images=${request.messages.sumOf { it.images.size }} payload_bytes=${payloadText.toByteArray().size} max_output=${request.maxOutputTokens}"
         }
         val call = client.newCall(
             Request.Builder().url("$base/chat/completions")
@@ -159,7 +165,8 @@ class OpenAiChatGateway(
                             localizedText(
                                 "无法连接模型服务，请检查网络和服务地址",
                                 "Could not connect to the model service. Check your network and service URL."
-                            )
+                            ),
+                            retryable = !e.isConfigurationFailure(),
                         )
                     )
                     close()
@@ -167,6 +174,7 @@ class OpenAiChatGateway(
 
                 override fun onResponse(call: Call, response: Response) {
                     AgentLog.i("Model") { "response_headers model=$model code=${response.code}" }
+                    // Flow 可能已被取消而协程体不再执行，关闭响应不能只依赖协程体内的 finally。
                     launch(Dispatchers.IO) {
                         try {
                             response.use {
@@ -220,9 +228,9 @@ class OpenAiChatGateway(
                                     }
                                     // 只扫描错误体里的溢出标识字段做分类，正文内容不回显（可能含密钥或隐私）。
                                     // 但保留服务端业务错误码（error.code）随消息上抛并按级别记录，便于定位根因。
-                                    val errorBody = it.body?.string()?.take(16_384)
+                                    val errorBody = it.peekBody(16_384).string()
                                     val serverCode = runCatching {
-                                        Json.parseToJsonElement(errorBody ?: "{}")
+                                        Json.parseToJsonElement(errorBody)
                                             .jsonObject["error"]
                                             ?.jsonObject?.get("code")
                                             ?.jsonPrimitive?.contentOrNull
@@ -233,7 +241,11 @@ class OpenAiChatGateway(
                                     }.getOrDefault(it.code == 413)
                                     val safeServerCode = serverCode?.takeIf(::isSafeServerErrorCode)
                                     val serverTag = safeServerCode?.let { " · $it" }.orEmpty()
-                                    send(ModelEvent.Error("$message (HTTP ${it.code}$serverTag)", contextOverflow = overflow)); return@use
+                                    send(ModelEvent.Error(
+                                        "$message (HTTP ${it.code}$serverTag)",
+                                        contextOverflow = overflow,
+                                        retryAfterMillis = it.retryAfterMillis(),
+                                    )); return@use
                                 }
                                 val source = it.body?.source() ?: throw IOException("empty body")
                                 val data = StringBuilder()
@@ -254,8 +266,10 @@ class OpenAiChatGateway(
                                         done = true; return
                                     }
                                     val json = Json.parseToJsonElement(value).jsonObject
-                                    if (json["error"] != null) throw IOException("server error")
-                                    json["usage"]?.takeUnless { u -> u is JsonNull }?.jsonObject?.let { usage ->
+                                    json["error"]?.takeUnless { error -> error is JsonNull }?.let { error ->
+                                        throw StreamErrorException(detectContextOverflow(400, error.toString()))
+                                    }
+                                    (json["usage"] as? JsonObject)?.let { usage ->
                                         send(
                                             ModelEvent.Usage(
                                                 usage["prompt_tokens"]?.jsonPrimitive?.intOrNull,
@@ -263,27 +277,28 @@ class OpenAiChatGateway(
                                             )
                                         )
                                     }
+                                    // 不少兼容服务把“没有”写成显式 null，一律按缺失处理。
                                     val choice =
-                                        json["choices"]?.jsonArray?.firstOrNull()?.jsonObject
+                                        (json["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
                                             ?: return
-                                    val delta = choice["delta"]?.jsonObject
-                                    delta?.get("tool_calls")?.jsonArray?.forEach { element ->
+                                    val delta = choice["delta"] as? JsonObject
+                                    (delta?.get("tool_calls") as? JsonArray)?.forEach { element ->
                                         val value = element.jsonObject
+                                        // 部分服务在后续分片里把 id 固定写成空串，不能覆盖首个分片的真实 ID。
+                                        val id = value.text("id")
+                                        val function = value["function"] as? JsonObject
+                                        val name = function?.text("name")
+                                        // 缺少 index 时，既无 id 也无 name 的分片只能是上一个调用的续传。
                                         val index = value["index"]?.jsonPrimitive?.intOrNull
+                                            ?: pendingCalls.keys.lastOrNull()?.takeIf { id == null && name == null }
                                             ?: pendingCalls.size
                                         val pending = pendingCalls.getOrPut(index) { PendingCall() }
-                                        value["id"]?.jsonPrimitive?.contentOrNull?.let {
-                                            pending.id = it
-                                        }
-                                        value["function"]?.jsonObject?.let { function ->
-                                            function["name"]?.jsonPrimitive?.contentOrNull?.let { chunk ->
-                                                // tool_calls 的 name 与 arguments 都是 delta 片段，必须按到达顺序原样拼接。
-                                                pending.name += chunk
-                                            }
-                                            function["arguments"]?.jsonPrimitive?.contentOrNull?.let(
-                                                pending.arguments::append
-                                            )
-                                        }
+                                        id?.let { pending.id = it }
+                                        // tool_calls 的 name 与 arguments 都是 delta 片段，必须按到达顺序原样拼接。
+                                        name?.let { pending.name += it }
+                                        function?.get("arguments")?.jsonPrimitive?.contentOrNull?.let(
+                                            pending.arguments::append
+                                        )
                                     }
                                     listOf(
                                         "reasoning_content",
@@ -297,9 +312,7 @@ class OpenAiChatGateway(
                                     (delta?.get("content") as? JsonPrimitive)?.contentOrNull
                                         ?.takeIf(String::isNotEmpty)
                                         ?.let { text -> send(ModelEvent.TextDelta(text)) }
-                                    choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { reason ->
-                                        finish = reason
-                                    }
+                                    choice.text("finish_reason")?.let { reason -> finish = reason }
                                 }
                                 // Okio 在完整 UTF-8 行上解码，网络包切在中文字符中间也不会乱码。
                                 while (!done) {
@@ -320,12 +333,15 @@ class OpenAiChatGateway(
                                     }
                                 }
                                 if (data.isNotEmpty()) dispatch()
-                                pendingCalls.values.forEach { pending ->
-                                    if (pending.id.isNotBlank() && pending.name.isNotBlank()) {
+                                val interrupted = !done && finish == null
+                                // 中断时参数可能只收到一半：不下发残缺调用，本次请求因此仍可安全重试。
+                                if (!interrupted) pendingCalls.values.forEach { pending ->
+                                    if (pending.name.isNotBlank()) {
                                         send(
                                             ModelEvent.ToolCall(
                                                 RequestedToolCall(
-                                                    pending.id,
+                                                    // 服务未提供 ID 时本地生成，否则工具结果无法与调用对应；接口限制最长 40 字符。
+                                                    pending.id.ifEmpty { "call_" + UUID.randomUUID().toString().replace("-", "") },
                                                     pending.name,
                                                     pending.arguments.toString().ifBlank { "{}" },
                                                 )
@@ -336,7 +352,7 @@ class OpenAiChatGateway(
                                 AgentLog.i("Model") {
                                     "response_complete model=$model finish=${finish ?: if (done) "stop" else "interrupted"} tool_calls=${pendingCalls.size} duration_ms=${System.currentTimeMillis() - requestStartedAt}"
                                 }
-                                if (!done && finish == null) send(
+                                if (interrupted) send(
                                     ModelEvent.Error(
                                         localizedText(
                                             "回复意外中断，已生成的内容已保留",
@@ -365,16 +381,20 @@ class OpenAiChatGateway(
                             AgentLog.e("Model", error) {
                                 "response_failed model=$model duration_ms=${System.currentTimeMillis() - requestStartedAt}"
                             }
+                            val overflow = error is StreamErrorException && error.contextOverflow
                             if (!call.isCanceled()) send(
                                 ModelEvent.Error(
                                     localizedText(
                                         "回复意外中断，已生成的内容已保留",
                                         "The response was interrupted. Generated content was preserved."
-                                    )
+                                    ),
+                                    contextOverflow = overflow,
+                                    // 超限请求原样重发必然再次失败，应交给运行时压缩后重试。
+                                    retryable = if (overflow) false else null,
                                 )
                             )
-                        } finally { response.close(); close() }
-                    }
+                        } finally { close() }
+                    }.invokeOnCompletion { response.close() }
                 }
         })
         awaitClose { call.cancel() }
@@ -388,4 +408,33 @@ class OpenAiChatGateway(
 internal fun streamingChatHttpClient(): OkHttpClient = OkHttpClient.Builder()
     .readTimeout(0, TimeUnit.SECONDS)
     .callTimeout(0, TimeUnit.SECONDS)
+    // 没有读取超时就需要另一种方式发现已失效的 HTTP/2 连接，否则切换网络后会永远等待。
+    .pingInterval(30, TimeUnit.SECONDS)
+    // HTTP/1.1 没有 ping，静默断开的空闲连接会让下一次请求一直挂起；缩短保留时间，只覆盖连续的工具循环。
+    .connectionPool(ConnectionPool(5, 30, TimeUnit.SECONDS))
+    // 客户端由所有会话共享；默认每主机 5 个并发会让更多会话的长时间流式回复互相排队。
+    .dispatcher(Dispatcher().apply { maxRequestsPerHost = maxRequests })
     .build()
+
+/** 应用每次执行都会新建网关；共享客户端才能跨执行复用连接，省去重复握手并避免线程池堆积。 */
+private val sharedStreamingClient by lazy(::streamingChatHttpClient)
+
+/** 已返回 200 后在流内报告的错误；只保留分类结果，不携带服务端正文。 */
+private class StreamErrorException(val contextOverflow: Boolean) : IOException("server error")
+
+/** 缺失、显式 null 与空串在各家兼容服务中含义相同。 */
+private fun JsonObject.text(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
+
+/** 证书不受信任或明文流量被禁止属于配置问题，重试不会成功；其余连接失败按瞬时故障处理。 */
+private fun IOException.isConfigurationFailure(): Boolean =
+    this is UnknownServiceException || this is SSLPeerUnverifiedException ||
+        generateSequence<Throwable>(this) { it.cause }.any { it is CertificateException }
+
+/** Retry-After 允许秒数或 HTTP 日期两种写法。 */
+private fun Response.retryAfterMillis(): Long? {
+    val value = header("Retry-After")?.trim() ?: return null
+    val millis = value.toLongOrNull()?.let(TimeUnit.SECONDS::toMillis)
+        ?: headers.getDate("Retry-After")?.let { it.time - System.currentTimeMillis() }
+    return millis?.coerceAtLeast(0)
+}

@@ -31,6 +31,7 @@ import xyz.chouxuewei.mobile_agent.tools.ToolCatalog
 import xyz.chouxuewei.mobile_agent.tools.ToolPermissionRepository
 import xyz.chouxuewei.mobile_agent.attachments.AttachmentManager
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.MutableStateFlow
 import xyz.chouxuewei.mobile_agent.core.AgentLog
@@ -160,6 +161,7 @@ class PrototypeApplication : Application() {
         require(backend != xyz.chouxuewei.mobile_agent.core.DecisionBackend.NONE) {
             localizedText("尚未选择专用后端", "No dedicated backend is selected")
         }
+        xyz.chouxuewei.mobile_agent.model.resetDecisionBreakers()
         val provider = resolveDecisionProvider(backend) ?: error(
             localizedText(
                 "配置不完整：请检查地址、密钥与出站同意",
@@ -264,15 +266,18 @@ class PrototypeApplication : Application() {
     }
 
     suspend fun exportBackup(uri: android.net.Uri) {
-        val json = conversations.exportBackupJson()
-        contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-            ?: error(localizedText("无法写入所选位置", "Could not write to the selected location."))
+        withContext(Dispatchers.IO) {
+            val json = conversations.exportBackupJson()
+            // “w” 从 Android 10 起不保证截断：覆盖更长的旧备份会残留尾部，导致文件不再是有效 JSON。
+            contentResolver.openOutputStream(uri, "wt")?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                ?: error(localizedText("无法写入所选位置", "Could not write to the selected location."))
+        }
     }
 
-    suspend fun importBackup(uri: android.net.Uri): RoomConversationStore.BackupReport {
+    suspend fun importBackup(uri: android.net.Uri): RoomConversationStore.BackupReport = withContext(Dispatchers.IO) {
         val raw = contentResolver.openInputStream(uri)?.use { String(it.readBytes(), Charsets.UTF_8) }
             ?: error(localizedText("无法读取所选文件", "Could not read the selected file."))
-        return conversations.importBackupJson(raw)
+        conversations.importBackupJson(raw)
     }
 
     /** 保留策略入口：删除早于指定天数的登记产物（文件与索引一起移除），聊天里的产物卡片随后显示为已失效。 */
@@ -302,10 +307,16 @@ class PrototypeApplication : Application() {
         }
         applicationScope.launch(Dispatchers.IO) {
             // 启动时没有正在写入的工具任务，适合安全回收上次异常中断留下的孤立文件。
-            artifacts.cleanup()
-            attachments.cleanup()
+            // 各项互不依赖，任何一项失败（如磁盘已满）都不能让应用启动即崩溃。
+            suspend fun housekeeping(name: String, block: suspend () -> Unit) = try {
+                block()
+            } catch (failure: Exception) {
+                AgentLog.w("App", failure) { "startup_cleanup_failed task=$name" }
+            }
+            housekeeping("artifacts") { artifacts.cleanup() }
+            housekeeping("attachments") { attachments.cleanup() }
             // 决策审计只保留最近 30 天，记录本身不含敏感原文。
-            decisionAudit.prune(System.currentTimeMillis() - 30L * 86_400_000L)
+            housekeeping("decision_audit") { decisionAudit.prune(System.currentTimeMillis() - 30L * 86_400_000L) }
         }
         // 广告守卫：持久化配置单向灌入引擎；引擎里的修改经 persister 回写，applyPersisted 自身不触发回写。
         AdGuardEngine.persister = { snapshot ->

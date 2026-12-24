@@ -1,8 +1,14 @@
 package xyz.chouxuewei.mobile_agent.core
 
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -142,5 +148,60 @@ class GatewayResilienceTest {
         assertEquals(2, primaryCalls)
         assertEquals(1, backupCalls)
         assertEquals("备用恢复", events.filterIsInstance<ModelEvent.TextDelta>().joinToString("") { it.text })
+    }
+
+    /** 前若干次以 [failure] 失败，随后成功；返回（调用次数，各次等待时长，收到的事件）。 */
+    private fun retryOnce(failure: suspend kotlinx.coroutines.flow.FlowCollector<ModelEvent>.() -> Unit) = runBlocking {
+        var calls = 0
+        val waits = mutableListOf<Long>()
+        val upstream = ChatModelGateway { flow {
+            if (calls++ == 0) failure() else { emit(ModelEvent.TextDelta("恢复")); emit(ModelEvent.Completed("stop")) }
+        } }
+        val events = RetryingGateway(upstream, sleeper = { waits += it }).stream(request()).toList()
+        Triple(calls, waits.toList(), events)
+    }
+
+    @Test fun retryWaitsAtLeastAsLongAsTheServerAsked() {
+        val (calls, waits, _) = retryOnce { emit(ModelEvent.Error("限流 (HTTP 429)", retryAfterMillis = 5_000)) }
+        assertEquals(2, calls)
+        assertEquals(listOf(5_000L), waits)
+        // 服务端要求比退避还短时，仍按退避等待。
+        assertEquals(listOf(1_000L), retryOnce { emit(ModelEvent.Error("限流 (HTTP 429)", retryAfterMillis = 10)) }.second)
+    }
+
+    @Test fun retryIsAbandonedWhenTheServerAsksForAnUnreasonableWait() {
+        val (calls, waits, events) = retryOnce { emit(ModelEvent.Error("额度用尽 (HTTP 429)", retryAfterMillis = 3_600_000)) }
+        assertEquals(1, calls)
+        assertTrue(waits.isEmpty())
+        assertEquals("额度用尽 (HTTP 429)", (events.single() as ModelEvent.Error).message)
+    }
+
+    @Test fun gatewayVerdictOverridesMessageGuessing() {
+        assertEquals(1, retryOnce { emit(ModelEvent.Error("证书校验中断", retryable = false)) }.first)
+        assertEquals(2, retryOnce { emit(ModelEvent.Error("无法连接模型服务", retryable = true)) }.first)
+    }
+
+    @Test fun onlyTransportExceptionsAreRetried() {
+        assertEquals(2, retryOnce { throw IOException("unexpected end of stream") }.first)
+        assertEquals(1, retryOnce { throw IllegalArgumentException("服务地址无效") }.first)
+    }
+
+    @Test fun upstreamInternalTimeoutIsRetriedButRealCancellationIsNot() = runBlocking {
+        assertEquals(2, retryOnce { withTimeout(10) { awaitCancellation() } }.first)
+        var calls = 0
+        val entered = CompletableDeferred<Unit>()
+        val upstream = ChatModelGateway { flow { calls++; entered.complete(Unit); awaitCancellation() } }
+        val job = launch { RetryingGateway(upstream, sleeper = {}).stream(request()).collect {} }
+        entered.await(); job.cancelAndJoin()
+        assertEquals(1, calls)
+    }
+
+    @Test fun backupFailureReasonReachesTheCollectorIntact() = runBlocking {
+        val gateway = FailoverGateway(failing("主模型不可用 (HTTP 503)"), failing("备用密钥无效 (HTTP 401)"))
+        // 与 ChatRuntime 相同：收集方在收到错误事件时直接抛出。
+        val thrown = runCatching {
+            gateway.stream(request()).collect { if (it is ModelEvent.Error) error(it.message) }
+        }.exceptionOrNull()
+        assertEquals("备用密钥无效 (HTTP 401)", thrown?.message)
     }
 }

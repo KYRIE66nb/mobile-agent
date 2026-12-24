@@ -6,8 +6,12 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="datastore/model_settings.preferences_pb" />
+        <exclude domain="file" path="subtimer_diag/" />
+        <exclude domain="file" path="subtimer_frames/" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore/model_settings.preferences_pb" />
+        <exclude domain="file" path="subtimer_diag/" />
+        <exclude domain="file" path="subtimer_frames/" />
     </device-transfer>
 </data-extraction-rules>

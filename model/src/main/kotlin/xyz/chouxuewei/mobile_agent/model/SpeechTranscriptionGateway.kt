@@ -4,21 +4,15 @@ import xyz.chouxuewei.mobile_agent.core.localizedText
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
-import okhttp3.Response
 
 data class SpeechTranscriptionConfig(
     val endpointUrl: String,
@@ -76,13 +70,16 @@ class SpeechTranscriptionGateway(
                 .post(body)
                 .build(),
         )
-        val response = call.await()
-        response.use {
-            if (!it.isSuccessful) throw IllegalStateException(httpErrorMessage(it.code))
-            val raw = it.body?.string().orEmpty()
-            return runCatching {
-                Json.parseToJsonElement(raw).jsonObject["text"]?.jsonPrimitive?.contentOrNull
-            }.getOrNull() ?: throw IllegalStateException(localizedText("语音接口返回格式不兼容，需要 JSON 文本字段 text", "The speech API response is incompatible; it must contain the JSON text field."))
+        return try {
+            call.await { response ->
+                if (!response.isSuccessful) throw IllegalStateException(httpErrorMessage(response.code))
+                val raw = response.body?.string().orEmpty()
+                runCatching {
+                    Json.parseToJsonElement(raw).jsonObject["text"]?.jsonPrimitive?.contentOrNull
+                }.getOrNull() ?: throw IllegalStateException(localizedText("语音接口返回格式不兼容，需要 JSON 文本字段 text", "The speech API response is incompatible; it must contain the JSON text field."))
+            }
+        } catch (error: IOException) {
+            throw IOException(localizedText("无法连接语音服务，请检查网络和 API 地址", "Could not connect to the speech service. Check your network and API URL."), error)
         }
     }
 
@@ -98,19 +95,4 @@ class SpeechTranscriptionGateway(
     private companion object {
         const val MAX_AUDIO_BYTES = 25L * 1024 * 1024
     }
-}
-
-private suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
-    continuation.invokeOnCancellation { cancel() }
-    enqueue(object : Callback {
-        override fun onFailure(call: Call, error: IOException) {
-            if (continuation.isActive) continuation.resumeWithException(
-                IOException(localizedText("无法连接语音服务，请检查网络和 API 地址", "Could not connect to the speech service. Check your network and API URL."), error),
-            )
-        }
-
-        override fun onResponse(call: Call, response: Response) {
-            if (continuation.isActive) continuation.resume(response) else response.close()
-        }
-    })
 }

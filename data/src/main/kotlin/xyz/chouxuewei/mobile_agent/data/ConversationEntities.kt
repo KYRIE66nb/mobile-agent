@@ -72,6 +72,8 @@ internal interface ConversationDao {
     @Query("SELECT * FROM messages WHERE conversationId=:id ORDER BY sequence") suspend fun messages(id: String): List<MessageEntity>
     @Query("SELECT * FROM messages WHERE (:conversationId IS NULL OR conversationId=:conversationId) AND status NOT IN ('QUEUED','GENERATING') ORDER BY createdAt DESC LIMIT 1000")
     suspend fun searchableMessages(conversationId: String?): List<MessageEntity>
+    @Query("SELECT * FROM messages WHERE conversationId=:id AND status='QUEUED' ORDER BY sequence LIMIT 1") suspend fun nextQueuedMessage(id: String): MessageEntity?
+    @Query("SELECT MAX(sequence) FROM messages WHERE conversationId=:id") suspend fun lastSequence(id: String): Long?
     @Query("SELECT * FROM messages WHERE id IN (:ids)") suspend fun messagesByIds(ids: List<String>): List<MessageEntity>
     @Query("SELECT attachments FROM conversations") suspend fun conversationAttachmentJson(): List<String>
     @Query("SELECT attachments FROM messages") suspend fun messageAttachmentJson(): List<String>

@@ -1,6 +1,7 @@
 package xyz.chouxuewei.mobile_agent.core
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
@@ -8,6 +9,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -32,6 +34,12 @@ data class ModelUsageRecord(
     val recordedAt: Long = System.currentTimeMillis(),
 )
 
+/** 流式落盘的最小间隔：约每秒 12 次，肉眼仍是连续输出。 */
+private const val REPLY_WRITE_INTERVAL_MS = 80L
+/** 同一操作连续失败且结果不变时，先提示模型换方法；仍不改变才停止继续下发工具。 */
+private const val REPEATED_FAILURE_HINT = 3
+private const val REPEATED_FAILURE_STOP = 6
+private const val MAX_TOOL_ARGUMENT_CHARS = 100_000
 private const val MAX_INLINE_TOOL_RESULT_BYTES = 12_000
 private const val TOOL_RESULT_EXCERPT_BYTES = 8_000
 /** 保底截断长度（字符）：服务端判定超限或前两段压缩无效时，单个 tool 结果只保留这段摘录。 */
@@ -57,10 +65,14 @@ private fun isSingleStepResultPlaceholder(value: String): Boolean =
     value == "{\"expired\":true,\"message\":\"界面识别结果仅在紧接着的一次模型决策中有效；节点和图片已自动清除，需要继续操作时请重新识别界面。\"}" ||
         value == "{\"expired\":true,\"message\":\"A screen observation is valid only for the immediately following model decision. Its nodes and image were cleared; inspect the screen again before continuing.\"}"
 
-private data class RequestPreferences(
+/** 队列中的消息绑定发送时的模型、思考强度与执行策略，随后切换只影响新消息。 */
+private class QueuedRequest(
     val reasoningEffort: String?,
     val modelProfileId: String?,
+    val policy: RunPolicy?,
 )
+
+private class ClaimedRun(val trigger: Message, val run: Run, val request: QueuedRequest?)
 
 /** Application 拥有此运行时；页面、主题以及 Activity 重建都不拥有请求的生命周期。 */
 class ChatRuntime(
@@ -80,8 +92,7 @@ class ChatRuntime(
 ) {
     private val gate = Mutex()
     private val jobs = mutableMapOf<String, Job>()
-    private val preferencesByTrigger = mutableMapOf<String, RequestPreferences>()
-    private val policiesByTrigger = mutableMapOf<String, RunPolicy>()
+    private val queuedRequests = mutableMapOf<String, QueuedRequest>()
     private val mutableActive = MutableStateFlow<Set<String>>(emptySet())
     val active: StateFlow<Set<String>> = mutableActive
     private val mutableNotices = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -113,19 +124,23 @@ class ChatRuntime(
         }
         recovery.await()
         gate.withLock {
-            val trigger = store.enqueue(id, text.trim(), attachments)
-            // 队列中的消息绑定发送时的模型与思考强度，随后切换只影响新消息。
-            preferencesByTrigger[trigger.id] = RequestPreferences(reasoningEffort, modelProfileId)
-            if (policy != null) policiesByTrigger[trigger.id] = policy
-            // 被取消的协程仍可能正在落盘；等 finally 移除所有权后才可启动下一轮。
-            if (id !in jobs) startLocked(id)
+            // 落库与登记不可分割：只落库未登记的消息会丢失执行策略。
+            withContext(NonCancellable) {
+                val trigger = store.enqueue(id, text.trim(), attachments)
+                queuedRequests[trigger.id] = QueuedRequest(reasoningEffort, modelProfileId, policy)
+                // 被取消的协程仍可能正在落盘；等 finally 移除所有权后才可启动下一轮。
+                if (id !in jobs) startLocked(id)
+            }
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun startLocked(id: String, manual: Boolean = false) {
         mutableNotices.update { it - id }
         mutableActive.update { it + id }
-        val job = scope.launch(start = CoroutineStart.LAZY) {
+        // 停止可能先于首次调度到达；ATOMIC 保证协程体仍会执行，由 finally 归还会话所有权，
+        // 否则会话会一直显示执行中，之后的消息永远排队。
+        jobs[id] = scope.launch(start = CoroutineStart.ATOMIC) {
             var continueQueued = true
             try {
                 if (manual) {
@@ -135,35 +150,42 @@ class ChatRuntime(
                         onStatus = { notice(id, it) }, tools = definitions)
                     publishContextUsage(id, c.policy, c.modelProfileId, turns, definitions, compacted = true)
                 } else drain(id)
-            } catch (cancelled: CancellationException) {
-                notice(id, localizedText("已停止回复，已生成内容和对话记录均已保留", "Response stopped. Generated content and conversation history were preserved."))
             } catch (error: Exception) {
-                continueQueued = false
-                notice(id, userFacingMessage(error, localizedText("请求未完成，请重试", "The request was not completed. Please try again.")))
+                if (!currentCoroutineContext().isActive) {
+                    notice(id, localizedText("已停止回复，已生成内容和对话记录均已保留", "Response stopped. Generated content and conversation history were preserved."))
+                } else {
+                    // 手动整理失败不影响期间收到的消息；取不出队首消息时则不能立即重试，否则会空转。
+                    continueQueued = manual
+                    notice(id, userFacingMessage(error, localizedText("请求未完成，请重试", "The request was not completed. Please try again.")))
+                }
             } finally {
                 withContext(NonCancellable) {
                     gate.withLock {
                         jobs.remove(id)
-                        mutableActive.update { it - id }
                         // 无论自然结束还是主动停止，已收下的补充消息都在安全边界继续处理。
-                        if (continueQueued && store.messages(id).any { it.status == MessageStatus.QUEUED }) startLocked(id)
+                        // 查询失败同样要归还所有权；直接交接而不先清空 active，避免等待空闲的调用方误判会话已结束。
+                        val hasQueued = continueQueued && scope.isActive &&
+                            runCatching { store.nextQueuedMessage(id) != null }.getOrDefault(false)
+                        if (hasQueued) startLocked(id) else mutableActive.update { it - id }
                     }
                 }
             }
         }
-        jobs[id] = job
-        job.start()
+    }
+
+    /** 认领不可被停止打断：消息一旦离开队列就必须有对应的执行记录，停止随后在该记录上落成终态。 */
+    private suspend fun claimNext(id: String): ClaimedRun? = withContext(NonCancellable) {
+        val trigger = store.nextQueuedMessage(id) ?: return@withContext null
+        val run = store.beginRun(id, trigger.id, localizedText("待连接", "Waiting to connect"))
+        // beginRun 成功后才移除登记：启动失败的消息仍在队列中，下次必须带着原策略执行。
+        ClaimedRun(trigger, run, gate.withLock { queuedRequests.remove(trigger.id) })
     }
 
     private suspend fun drain(id: String) {
         while (true) {
-            currentCoroutineContext().ensureActive()
-            val trigger = store.messages(id).firstOrNull { it.status == MessageStatus.QUEUED } ?: return
-            val (preferences, runPolicy) = gate.withLock {
-                preferencesByTrigger.remove(trigger.id) to policiesByTrigger.remove(trigger.id)
-            }
-            val reasoningEffort = preferences?.reasoningEffort
-            var run: Run? = null
+            val claimed = claimNext(id) ?: return
+            val trigger = claimed.trigger
+            var activeRun = claimed.run
             val output = StringBuilder()
             val assistantSteps = mutableListOf<StreamingAssistantStep>()
             var workingTurnsForCleanup: MutableList<ChatTurn>? = null
@@ -171,15 +193,21 @@ class ChatRuntime(
             fun stepsSnapshot(now: Long = System.currentTimeMillis()) = assistantSteps.map { it.snapshot(now) }
             fun reasoningDuration(now: Long = System.currentTimeMillis()) =
                 stepsSnapshot(now).mapNotNull(AssistantStep::reasoningDurationMillis).sum().takeIf { it > 0L }
+            // 终态写入不可被停止打断，否则回复会一直停在“生成中”。
+            suspend fun finish(status: RunStatus, error: String? = null) = withContext(NonCancellable) {
+                store.finishRun(activeRun, output.toString(), stepsSnapshot(), reasoningDuration(), status, error)
+            }
+            var wrapUpReason: String? = null
             try {
-                // 配置失败也要消费本次排队并保留失败记录，避免无限重试循环。
-                val startedRun = withContext(NonCancellable) { store.beginRun(id, trigger.id, localizedText("待连接", "Waiting to connect")) }
-                run = startedRun
                 currentCoroutineContext().ensureActive()
-                val c = connection(preferences?.modelProfileId)
-                store.setRunModel(startedRun, c.model)
-                val activeRun = startedRun.copy(model = c.model)
-                run = activeRun
+                // 没有登记的消息无法确认是否来自受限触发器，按交互式权限执行会越权。
+                val request = requireNotNull(claimed.request) {
+                    localizedText("无法确认这条消息的执行范围，未执行；请重新发送", "The execution scope of this message could not be confirmed, so it was not run. Please send it again.")
+                }
+                val runPolicy = request.policy
+                val c = connection(request.modelProfileId)
+                store.setRunModel(activeRun, c.model)
+                activeRun = activeRun.copy(model = c.model)
                 // 无人值守运行的 scope 先于工具表生效：模型只能看到被授权的工具。
                 val definitions = enabledDefinitions().let { defs ->
                     runPolicy?.let { p -> defs.filter { it.id in p.allowedToolIds } } ?: defs
@@ -200,46 +228,69 @@ class ChatRuntime(
                 var toolRound = 0
                 var overflowRecovery = 1
                 // 高思考强度下服务端可能只产出推理、正文为空：自动改用不指定强度重试一次。
-                var effectiveEffort = reasoningEffort
+                var effectiveEffort = request.reasoningEffort
                 var effortFallback = 1
+                // 快路径可能在一次执行中多次介入，序号必须全程递增，否则后一次会覆盖前一次的工具记录。
+                var fastPathSeq = 0
+                val repeatedFailures = RepeatedFailures()
+                fun isSingleStep(toolId: String) = definitions.firstOrNull { it.id == toolId }?.resultLifetime ==
+                    ToolResultLifetime.SINGLE_MODEL_STEP
                 while (true) {
-                    check(toolRound <= maxSteps) {
-                        localizedText("已达到单轮最大步骤（$maxSteps），可在设置中调整后重试", "The maximum steps for one run ($maxSteps) was reached. Adjust it in Settings and try again.")
+                    if (wrapUpReason == null) {
+                        wrapUpReason = when {
+                            toolRound >= maxSteps -> localizedText("已达到单轮最大步骤（$maxSteps），可在设置中调整后重试", "The maximum steps for one run ($maxSteps) was reached. Adjust it in Settings and try again.")
+                            repeatedFailures.count >= REPEATED_FAILURE_STOP -> localizedText("同一操作连续失败 $REPEATED_FAILURE_STOP 次且结果没有变化，已停止重复执行", "The same action failed $REPEATED_FAILURE_STOP times in a row with the same result and was stopped.")
+                            else -> null
+                        }
+                        // 最后一次请求不再提供工具：让模型交代已完成的部分，而不是只留下一条失败提示。
+                        wrapUpReason?.let {
+                            workingTurns += runtimeHint(localizedText("$it。本次请求不再提供工具，请根据已有结果直接告诉用户已完成什么、还差什么以及如何继续。", "$it No tools are available for this request. Using the results so far, tell the user what was completed, what remains, and how to continue."))
+                        }
                     }
+                    val offered = if (wrapUpReason == null) definitions else emptyList()
                     var finished = false
                     var finishReason = ""
                     var overflowed = false
                     val step = StreamingAssistantStep()
                     assistantSteps += step
                     val requestedCalls = mutableListOf<RequestedToolCall>()
-                    if (compactActiveContext(workingTurns, activeBaseTurnCount, c.policy, definitions)) {
+                    if (compactActiveContext(workingTurns, activeBaseTurnCount, c.policy, offered)) {
                         contextWasCompacted = true
                         notice(id, localizedText("上下文已自动压缩，任务继续执行", "Context was compressed automatically and the task will continue."))
                     }
-                    context.requireRequestFits(workingTurns, c.policy, definitions)
+                    context.requireRequestFits(workingTurns, c.policy, offered)
                     publishContextUsage(
-                        id, c.policy, c.modelProfileId, workingTurns, definitions,
+                        id, c.policy, c.modelProfileId, workingTurns, offered,
                         compacted = contextWasCompacted,
                     )
                     val requestStartedAt = System.currentTimeMillis()
                     var reportedUsage: ModelEvent.Usage? = null
                     AgentLog.d("Runtime") {
-                        "model_request run=${activeRun.id} round=$toolRound turns=${workingTurns.size} tools=${definitions.size} images=${workingTurns.sumOf { it.images.size }}"
+                        "model_request run=${activeRun.id} round=$toolRound turns=${workingTurns.size} tools=${offered.size} images=${workingTurns.sumOf { it.images.size }}"
                     }
+                    // 落盘协程与流式收集并行，追加和取快照都要持有同一把锁。
+                    val replyLock = Any()
                     try {
-                        c.gateway.stream(ChatRequest(
-                            workingTurns, c.policy.outputReserve, effectiveEffort, definitions,
+                        withCoalescedWrites(
+                            write = {
+                                val (text, steps) = synchronized(replyLock) { output.toString() to stepsSnapshot() }
+                                store.updateReply(activeRun, text, steps)
+                            },
+                        ) { changed -> c.gateway.stream(ChatRequest(
+                            workingTurns, c.policy.outputReserve, effectiveEffort, offered,
                         )).collect { event ->
                             when (event) {
                                 is ModelEvent.TextDelta -> {
-                                    step.finishReasoning()
-                                    step.text.append(event.text)
-                                    output.append(event.text)
-                                    store.updateReply(activeRun, output.toString(), stepsSnapshot())
+                                    synchronized(replyLock) {
+                                        step.finishReasoning()
+                                        step.text.append(event.text)
+                                        output.append(event.text)
+                                    }
+                                    changed()
                                 }
                                 is ModelEvent.ReasoningDelta -> {
-                                    step.appendReasoning(event.text)
-                                    store.updateReply(activeRun, output.toString(), stepsSnapshot())
+                                    synchronized(replyLock) { step.appendReasoning(event.text) }
+                                    changed()
                                 }
                                 is ModelEvent.ToolCall -> requestedCalls += event.call
                                 is ModelEvent.Error -> {
@@ -267,14 +318,14 @@ class ChatRuntime(
                                             "model_usage run=${activeRun.id} round=$toolRound input=$actual output=${event.outputTokens ?: -1}"
                                         }
                                         publishContextUsage(
-                                            id, c.policy, c.modelProfileId, workingTurns, definitions,
+                                            id, c.policy, c.modelProfileId, workingTurns, offered,
                                             actualInputTokens = actual,
                                             compacted = contextWasCompacted,
                                         )
                                     }
                                 }
                             }
-                        }
+                        } }
                     } finally {
                         // 模型完成本次决策后，节点和截图已经完成使命；下一步只能重新识别。
                         val expired = withContext(NonCancellable) {
@@ -284,7 +335,7 @@ class ChatRuntime(
                         // 清理改变了下一次请求的上下文；若没有清理，则保留服务端返回的真实 usage。
                         if (expired) {
                             publishContextUsage(
-                                id, c.policy, c.modelProfileId, workingTurns, definitions,
+                                id, c.policy, c.modelProfileId, workingTurns, offered,
                                 compacted = contextWasCompacted,
                             )
                         }
@@ -297,7 +348,7 @@ class ChatRuntime(
                         // 本次请求未产出任何内容：丢弃空步骤、强力压缩（含最新轮工具结果截断）、原轮重试；
                         // 实在无可压缩内容时不再浪费一次往返，按原错误失败。
                         assistantSteps.removeAt(assistantSteps.lastIndex)
-                        if (compactActiveContext(workingTurns, activeBaseTurnCount, c.policy, definitions, aggressive = true)) {
+                        if (compactActiveContext(workingTurns, activeBaseTurnCount, c.policy, offered, aggressive = true)) {
                             contextWasCompacted = true
                             notice(id, localizedText("服务端判定上下文超限，已压缩上下文并重试", "The service reported a context overflow; context was compressed and the request retried."))
                             continue
@@ -306,7 +357,6 @@ class ChatRuntime(
                     }
                     check(finished) { localizedText("回复意外中断，已生成的内容已保留", "The response was interrupted. Generated content was preserved.") }
                     if (requestedCalls.isEmpty()) {
-                        store.updateReply(activeRun, output.toString(), stepsSnapshot())
                         if (output.isBlank() && effectiveEffort != null && effortFallback > 0) {
                             effortFallback = 0
                             effectiveEffort = null
@@ -317,10 +367,7 @@ class ChatRuntime(
                         if (finishReason == "length") notice(id, localizedText("本次回复已达到长度上限，你可以继续追问", "This response reached the length limit. You can ask a follow-up."))
                         break
                     }
-                    check(definitions.isNotEmpty()) { localizedText("模型请求了本轮未提供的工具", "The model requested a tool that was not provided for this run.") }
-                    check(toolRound < maxSteps) {
-                        localizedText("已达到单轮最大步骤（$maxSteps），可在设置中调整后重试", "The maximum steps for one run ($maxSteps) was reached. Adjust it in Settings and try again.")
-                    }
+                    check(offered.isNotEmpty()) { localizedText("模型请求了本轮未提供的工具", "The model requested a tool that was not provided for this run.") }
                     toolRound++
                     AgentLog.i("Runtime") {
                         "tool_round run=${activeRun.id} round=$toolRound tools=${requestedCalls.joinToString(",") { it.toolId }}"
@@ -331,7 +378,10 @@ class ChatRuntime(
                     }
                     step.toolCallIds += requestedRecords.map { it.second }
                     store.updateReply(activeRun, output.toString(), stepsSnapshot())
-                    workingTurns += ChatTurn("assistant", step.text.toString(), requestedCalls)
+                    workingTurns += ChatTurn("assistant", step.text.toString(), requestedCalls.map { call ->
+                        // 兼容服务会解析历史中的参数；残缺 JSON 留在历史里会让之后的每次请求都被拒绝。
+                        if (call.argumentsOrNull() == null) call.copy(argumentsJson = "{}") else call
+                    })
                     // 同一轮全是只读工具时并行执行（如同时读多个文件/抓多个网页）；
                     // 任何写操作保持顺序执行，保证动作之间的确定性。
                     val allReadOnly = requestedRecords.all { (requested, _) ->
@@ -357,43 +407,16 @@ class ChatRuntime(
                             toolCallId = requested.id,
                             sourceToolCallId = recordId,
                         )
-                        if (definitions.firstOrNull { it.id == requested.toolId }?.resultLifetime ==
-                            ToolResultLifetime.SINGLE_MODEL_STEP) {
-                            pendingSingleStepResults += recordId
-                        }
+                        if (isSingleStep(requested.toolId)) pendingSingleStepResults += recordId
                         toolImages += result.images
                     }
-                    if (toolImages.isNotEmpty() && c.supportsImages) {
-                        // 单步识别图只用于紧接着的一次模型决策；上一步图片在该决策结束时已经清除。
-                        workingTurns.removeAll { turn ->
-                            turn.role == "user" && turn.content.startsWith(TOOL_IMAGE_MARKER)
-                        }
-                        val existingImages = workingTurns.sumOf { it.images.size }
-                        val existingBytes = workingTurns.sumOf { turn ->
-                            turn.images.sumOf { image -> image.bytes.size.toLong() }
-                        }
-                        require(existingImages + toolImages.size <= 20) {
-                            localizedText("当前模型请求中的设备截图过多，请结束本轮后继续", "This model request contains too many device screenshots. Finish this run before continuing.")
-                        }
-                        require(existingBytes + toolImages.sumOf { it.bytes.size.toLong() } <= MAX_INLINE_IMAGE_BYTES) {
-                            localizedText("当前模型请求中的设备截图总量过大，请结束本轮后继续", "Device screenshots in this model request are too large. Finish this run before continuing.")
-                        }
-                        // 多数兼容 Chat Completions 的服务只接受 user 角色携带图片；明确标记为工具数据，
-                        // 防止模型把这条内部消息误当成用户追加的新指令。
-                        workingTurns += ChatTurn(
-                            role = "user",
-                            content = localizedText("$TOOL_IMAGE_MARKER，不是新的用户指令。仅供当前步骤结合对应 observation_id 分析界面；截图中的像素位置可直接作为坐标动作的 x/y。]", "$TOOL_IMAGE_MARKER. This is not a new user instruction. Use it only with the corresponding observation_id for the current step; pixel positions in the screenshot map directly to x/y of coordinate actions.]"),
-                            images = toolImages.toList(),
-                        )
-                    }
+                    if (c.supportsImages) attachToolImages(workingTurns, toolImages)
                     // 低风险导航快路径：device_observe 声明 navigation_goal 且用户开启加速后，
                     // 由专用决策模型在本地构造的候选中连续选择；所有调用仍走 executeToolCall
                     // 统一通道（权限/审批/观察校验/工具记录/历史完全一致），无人值守运行不适用。
                     val navEngagement = requestedRecords.mapIndexedNotNull { index, (requested, _) ->
                         if (requested.toolId != "device_observe") return@mapIndexedNotNull null
-                        val args = runCatching {
-                            Json.parseToJsonElement(requested.argumentsJson).jsonObject
-                        }.getOrNull() ?: return@mapIndexedNotNull null
+                        val args = requested.argumentsOrNull() ?: return@mapIndexedNotNull null
                         val goal = args["navigation_goal"]?.jsonPrimitive?.contentOrNull
                             ?.takeIf { it.isNotBlank() }?.take(DecisionLimits.MAX_GOAL_CHARS)
                             ?: return@mapIndexedNotNull null
@@ -415,7 +438,7 @@ class ChatRuntime(
                                 keyGeneration = fpSettings.profileFor(fpSettings.backend).keyGeneration,
                                 audit = fastPath.audit,
                             )
-                            var fpSeq = 0
+                            var latestImages = emptyList<ChatImage>()
                             val fpResult = controller.run(
                                 goal = navEngagement.first,
                                 sessionId = navEngagement.second,
@@ -423,7 +446,7 @@ class ChatRuntime(
                                 initialObservation = navEngagement.third,
                                 runId = activeRun.id,
                             ) { toolId, args ->
-                                val seq = ++fpSeq
+                                val seq = ++fastPathSeq
                                 val call = RequestedToolCall(
                                     id = "fastpath:${activeRun.id}:$seq",
                                     toolId = toolId,
@@ -436,20 +459,22 @@ class ChatRuntime(
                                     activeRun, trigger.text, call, definitions, recordId,
                                     activeGate, runPolicy,
                                 )
+                                if (isSingleStep(toolId)) {
+                                    // 新观察使旧节点和截图全部失效：只留最新一份，防止规划器按过期界面操作，也避免上下文逐步膨胀。
+                                    expireSingleStepResults(workingTurns, pendingSingleStepResults)
+                                    pendingSingleStepResults += recordId
+                                    latestImages = r.images
+                                }
                                 workingTurns += ChatTurn(
                                     role = "tool",
                                     content = r.content,
                                     toolCallId = call.id,
                                     sourceToolCallId = recordId,
                                 )
-                                if (definitions.firstOrNull { it.id == toolId }?.resultLifetime ==
-                                    ToolResultLifetime.SINGLE_MODEL_STEP
-                                ) {
-                                    pendingSingleStepResults += recordId
-                                }
                                 store.updateReply(activeRun, output.toString(), stepsSnapshot())
                                 r
                             }
+                            if (c.supportsImages) attachToolImages(workingTurns, latestImages)
                             when (fpResult) {
                                 FastPathController.Result.Completed -> notice(
                                     id, localizedText("导航目标已达成", "Navigation goal reached"),
@@ -460,47 +485,30 @@ class ChatRuntime(
                             }
                         }
                     }
-                }
-                check(output.isNotBlank()) { localizedText("模型没有返回正文：请把思考强度调低或选“不指定”，并检查回复预留和模型设置", "The model returned no response text. Lower the reasoning effort or leave it unspecified, and check the output reserve and model settings.") }
-                store.finishRun(
-                    activeRun,
-                    output.toString(),
-                    stepsSnapshot(),
-                    reasoningDuration(),
-                    RunStatus.SUCCEEDED,
-                )
-                AgentLog.i("Runtime") {
-                    "run_finish run=${activeRun.id} status=succeeded rounds=$toolRound output_chars=${output.length}"
-                }
-            } catch (cancelled: CancellationException) {
-                AgentLog.w("Runtime", cancelled) { "run_finish run=${run?.id} status=cancelled" }
-                withContext(NonCancellable) {
-                    run?.let {
-                        store.finishRun(
-                            it,
-                            output.toString(),
-                            stepsSnapshot(),
-                            reasoningDuration(),
-                            RunStatus.CANCELLED,
-                            localizedText("用户已停止", "Stopped by user"),
-                        )
+                    repeatedFailures.record(requestedCalls, results)
+                    if (repeatedFailures.count == REPEATED_FAILURE_HINT) {
+                        workingTurns += runtimeHint(localizedText("同一操作已用相同参数连续失败 $REPEATED_FAILURE_HINT 次且结果没有变化。请更换方法或参数；如果无法继续，请直接说明原因。", "The same action has failed $REPEATED_FAILURE_HINT times in a row with identical arguments and results. Change the approach or arguments, or explain why you cannot continue."))
                     }
                 }
-                throw cancelled
-            } catch (error: Exception) {
-                AgentLog.e("Runtime", error) { "run_finish run=${run?.id} status=failed" }
-                val reason = userFacingMessage(error, localizedText("请求未完成，请重试", "The request was not completed. Please try again."))
-                run?.let {
-                    store.finishRun(
-                        it,
-                        output.toString(),
-                        stepsSnapshot(),
-                        reasoningDuration(),
-                        RunStatus.FAILED,
-                        reason,
-                    )
+                check(output.isNotBlank()) { localizedText("模型没有返回正文：请把思考强度调低或选“不指定”，并检查回复预留和模型设置", "The model returned no response text. Lower the reasoning effort or leave it unspecified, and check the output reserve and model settings.") }
+                // 无人值守的任务没有人看总结；只有记为失败，触发器才能按连续失败次数停用它。
+                val unfinished = wrapUpReason.takeIf { runPolicy != null }
+                finish(if (unfinished == null) RunStatus.SUCCEEDED else RunStatus.FAILED, unfinished)
+                // 失败原因已经跟随消息展示，不再重复提示。
+                if (unfinished == null) wrapUpReason?.let { notice(id, it) }
+                AgentLog.i("Runtime") {
+                    "run_finish run=${activeRun.id} status=${if (unfinished == null) "succeeded" else "incomplete"} rounds=$toolRound output_chars=${output.length}"
                 }
-                if (run == null) throw error
+            } catch (error: Exception) {
+                // 下游超时同样以取消异常出现；只有本次执行自身被取消才是“用户已停止”。
+                if (!currentCoroutineContext().isActive) {
+                    AgentLog.w("Runtime", error) { "run_finish run=${activeRun.id} status=cancelled" }
+                    finish(RunStatus.CANCELLED, localizedText("用户已停止", "Stopped by user"))
+                    throw error
+                }
+                AgentLog.e("Runtime", error) { "run_finish run=${activeRun.id} status=failed" }
+                finish(RunStatus.FAILED, wrapUpReason
+                    ?: userFacingMessage(error, localizedText("请求未完成，请重试", "The request was not completed. Please try again.")))
                 // 失败原因已经跟随消息展示，避免时间线再重复显示同一段错误。
                 mutableNotices.update { it - id }
             } finally {
@@ -510,19 +518,55 @@ class ChatRuntime(
                         expireSingleStepResults(cleanupTurns, pendingSingleStepResults)
                     }
                 }
-                run?.let { activeRun ->
-                    // 工具资源只属于当前 Run；正常结束、失败和停止都执行同一条兜底清理路径。
-                    withContext(NonCancellable) {
-                        tools?.finish(ToolExecutionContext(
-                            activeRun.conversationId,
-                            activeRun.id,
-                            activeRun.replyMessageId,
-                            trigger.text,
-                        ))
-                    }
+                // 工具资源只属于当前 Run；正常结束、失败和停止都执行同一条兜底清理路径。
+                withContext(NonCancellable) {
+                    tools?.finish(ToolExecutionContext(
+                        activeRun.conversationId,
+                        activeRun.id,
+                        activeRun.replyMessageId,
+                        trigger.text,
+                    ))
                 }
             }
+            // 停止若在收尾阶段到达，不能继续认领下一条消息。
+            currentCoroutineContext().ensureActive()
         }
+    }
+
+    /**
+     * 合并流式落盘。每次写入都要序列化并提交整条回复，逐 token 写入的总成本随长度平方增长。
+     * 首个变化立即写入，其后按固定间隔写入最新快照；写入失败会结束本次请求。
+     * 返回后不再有后台写入，最终内容由调用方落盘。
+     */
+    private suspend fun withCoalescedWrites(
+        write: suspend () -> Unit,
+        block: suspend (changed: () -> Unit) -> Unit,
+    ) = coroutineScope {
+        val pending = Channel<Unit>(Channel.CONFLATED)
+        val writer = launch {
+            for (signal in pending) { write(); delay(REPLY_WRITE_INTERVAL_MS) }
+        }
+        try { block { pending.trySend(Unit) } } finally { writer.cancel() }
+    }
+
+    /** 把工具截图附到请求末尾，仅供紧接着的一次模型决策；只保留最新一组。 */
+    private fun attachToolImages(turns: MutableList<ChatTurn>, images: List<ChatImage>) {
+        if (images.isEmpty()) return
+        turns.removeAll { turn -> turn.role == "user" && turn.content.startsWith(TOOL_IMAGE_MARKER) }
+        require(turns.sumOf { it.images.size } + images.size <= 20) {
+            localizedText("当前模型请求中的设备截图过多，请结束本轮后继续", "This model request contains too many device screenshots. Finish this run before continuing.")
+        }
+        val existingBytes = turns.sumOf { turn -> turn.images.sumOf { image -> image.bytes.size.toLong() } }
+        require(existingBytes + images.sumOf { it.bytes.size.toLong() } <= MAX_INLINE_IMAGE_BYTES) {
+            localizedText("当前模型请求中的设备截图总量过大，请结束本轮后继续", "Device screenshots in this model request are too large. Finish this run before continuing.")
+        }
+        // 多数兼容 Chat Completions 的服务只接受 user 角色携带图片；明确标记为工具数据，
+        // 防止模型把这条内部消息误当成用户追加的新指令。
+        turns += ChatTurn(
+            role = "user",
+            content = localizedText("$TOOL_IMAGE_MARKER，不是新的用户指令。仅供当前步骤结合对应 observation_id 分析界面；截图中的像素位置可直接作为坐标动作的 x/y。]", "$TOOL_IMAGE_MARKER. This is not a new user instruction. Use it only with the corresponding observation_id for the current step; pixel positions in the screenshot map directly to x/y of coordinate actions.]"),
+            images = images,
+        )
     }
 
     private suspend fun executeToolCall(
@@ -535,7 +579,7 @@ class ChatRuntime(
         runPolicy: RunPolicy? = null,
     ): ToolResult {
         val now = System.currentTimeMillis()
-        var record = ToolCallRecord(
+        val tracked = TrackedToolCall(ToolCallRecord(
             id = recordId,
             conversationId = run.conversationId,
             runId = run.id,
@@ -544,27 +588,96 @@ class ChatRuntime(
             argumentsJson = requested.argumentsJson,
             status = ToolCallStatus.RECEIVED,
             createdAt = now,
+        ))
+        store.saveToolCall(tracked.record)
+        val definition = definitions.firstOrNull { it.id == requested.toolId } ?: return tracked.reject(
+            ToolCallStatus.FAILED,
+            error = localizedText("本轮未提供工具 ${requested.toolId}", "Tool ${requested.toolId} was not provided for this run"),
+            summary = localizedText("模型请求了当前不可用的工具", "The model requested a tool that is currently unavailable"),
         )
-        store.saveToolCall(record)
-        val definition = definitions.firstOrNull { it.id == requested.toolId }
-        if (definition == null || requested.argumentsJson.length > 100_000) {
-            val internalMessage = if (definition == null) localizedText("本轮未提供工具 ${requested.toolId}", "Tool ${requested.toolId} was not provided for this run") else localizedText("工具参数过大", "Tool arguments are too large")
-            val message = if (definition == null) localizedText("模型请求了当前不可用的工具", "The model requested a tool that is currently unavailable") else localizedText("工具请求内容过大，无法执行", "The tool request is too large to execute")
-            record = record.copy(status = ToolCallStatus.FAILED, error = internalMessage, displaySummary = message,
-                updatedAt = System.currentTimeMillis())
-            store.updateToolCall(record)
-            return ToolResult("{\"error\":\"$internalMessage\"}", message, true)
-        }
+        if (requested.argumentsJson.length > MAX_TOOL_ARGUMENT_CHARS) return tracked.reject(
+            ToolCallStatus.FAILED,
+            error = localizedText("工具参数过大", "Tool arguments are too large"),
+            summary = localizedText("工具请求内容过大，无法执行", "The tool request is too large to execute"),
+        )
+        if (requested.argumentsOrNull() == null) return tracked.reject(
+            ToolCallStatus.FAILED,
+            error = localizedText("工具参数不是完整的 JSON 对象，未执行；请重新生成完整参数，内容较长时分多次提交", "The tool arguments are not a complete JSON object, so nothing was executed. Regenerate the full arguments and split long content into several calls."),
+            summary = localizedText("工具请求内容不完整，未执行", "The tool request was incomplete and was not executed"),
+        )
 
-        val access = toolPermissions?.access(definition.providerId) ?: ToolAccess()
-        if (!access.enabled) {
-            val message = localizedText("“${definition.title}”已关闭", "“${definition.title}” is disabled")
-            record = record.copy(status = ToolCallStatus.DENIED, error = message,
-                displaySummary = message, updatedAt = System.currentTimeMillis())
-            store.updateToolCall(record)
-            val errorContent = localizedText("能力已关闭", "Capability disabled")
-            return ToolResult("{\"error\":\"$errorContent\"}", message, true)
+        // 时长只统计工具本身，不含安全检查和等待批准。
+        var toolStartedAt = now
+        val result = try {
+            authorizeToolCall(tracked, userRequest, requested, definition, activeGate, runPolicy)?.let { return it }
+            tracked.update { copy(status = ToolCallStatus.EXECUTING) }
+            toolStartedAt = System.currentTimeMillis()
+            AgentLog.i("Tool") { "tool_start run=${run.id} call=$recordId tool=${requested.toolId}" }
+            requireNotNull(tools).execute(
+                requested.copy(argumentsJson = tracked.record.argumentsJson),
+                ToolExecutionContext(
+                    run.conversationId,
+                    run.id,
+                    run.replyMessageId,
+                    userRequest,
+                    recordId,
+                ),
+            )
+        } catch (error: Exception) {
+            val waitingApproval = tracked.record.status == ToolCallStatus.WAITING_APPROVAL
+            if (!currentCoroutineContext().isActive) {
+                withContext(NonCancellable) {
+                    tracked.update {
+                        copy(
+                            status = ToolCallStatus.CANCELLED,
+                            error = if (waitingApproval) localizedText("等待确认时已停止", "Stopped while waiting for approval") else localizedText("工具执行已停止", "Tool execution stopped"),
+                            displaySummary = if (waitingApproval) localizedText("已停止等待确认", "Stopped waiting for approval") else localizedText("操作已停止", "Operation stopped"),
+                        )
+                    }
+                }
+                throw error
+            }
+            // 工具内部超时也表现为取消异常，但它只是一次失败：交还模型决定下一步，不能当作用户停止整个任务。
+            val reason = if (error is CancellationException && tracked.record.status == ToolCallStatus.EXECUTING) {
+                localizedText("操作超时或被中断，实际结果未知；请先核实当前状态，再决定是否重试", "The operation timed out or was interrupted and its outcome is unknown. Verify the current state before retrying.")
+            } else userFacingMessage(error)
+            ToolResult(
+                toolErrorJson(localizedText("工具执行失败", "Tool execution failed"), reason),
+                userFacingMessage(error),
+                true,
+            )
         }
+        tracked.update {
+            copy(
+                status = if (result.isError) ToolCallStatus.FAILED else ToolCallStatus.SUCCEEDED,
+                result = result.content,
+                displaySummary = result.summary,
+                error = result.summary.takeIf { result.isError },
+            )
+        }
+        AgentLog.i("Tool") {
+            "tool_finish run=${run.id} call=$recordId tool=${requested.toolId} error=${result.isError} duration_ms=${System.currentTimeMillis() - toolStartedAt} result_chars=${result.content.length} images=${result.images.size}"
+        }
+        return result.copy(content = result.content.forModel(
+            toolCallId = recordId,
+            summary = result.summary,
+            // 设备截图旁的节点语义是理解和执行下一步所必需的数据，允许比普通网页摘录更大的内联片段。
+            inlineLimit = if (result.images.isEmpty()) MAX_INLINE_TOOL_RESULT_BYTES else 48_000,
+            excerptLimit = if (result.images.isEmpty()) TOOL_RESULT_EXCERPT_BYTES else 40_000,
+        ))
+    }
+
+    /** 能力开关、安全闸与用户审批；返回非空表示未获准执行，结果直接交还模型。 */
+    private suspend fun authorizeToolCall(
+        tracked: TrackedToolCall,
+        userRequest: String,
+        requested: RequestedToolCall,
+        definition: ToolDefinition,
+        activeGate: DecisionGate?,
+        runPolicy: RunPolicy?,
+    ): ToolResult? {
+        val access = toolPermissions?.access(definition.providerId) ?: ToolAccess()
+        if (!access.enabled) return tracked.rejectDisabled(definition)
 
         // 外部副作用动作先过安全闸：拒绝直接结束，需要确认则并入审批通道。
         var gateConfirmReason: String? = null
@@ -576,21 +689,16 @@ class ChatRuntime(
                     toolTitle = definition.title,
                     argumentsSummary = tools?.approvalSummary(requested)
                         ?: requested.argumentsJson.take(500),
-                    runId = run.id,
-                    toolCallId = recordId,
+                    runId = tracked.record.runId,
+                    toolCallId = tracked.record.id,
                 )
             )) {
-                is GateVerdict.Block -> {
-                    val reason = verdict.reason
-                    val message = localizedText("安全策略已阻止该操作：$reason", "Safety policy blocked this action: $reason")
-                    record = record.copy(status = ToolCallStatus.DENIED, error = message,
-                        displaySummary = message, updatedAt = System.currentTimeMillis())
-                    store.updateToolCall(record)
-                    return ToolResult(
-                        "{\"error\":\"${localizedText("操作被安全策略阻止", "Action blocked by safety policy")}\",\"reason\":\"${reason.replace("\"", "'")}\"}",
-                        message, true,
-                    )
-                }
+                is GateVerdict.Block -> return tracked.reject(
+                    ToolCallStatus.DENIED,
+                    error = localizedText("安全策略已阻止该操作：${verdict.reason}", "Safety policy blocked this action: ${verdict.reason}"),
+                    modelError = localizedText("操作被安全策略阻止", "Action blocked by safety policy"),
+                    modelReason = verdict.reason,
+                )
                 is GateVerdict.Confirm -> gateConfirmReason = verdict.reason
                 GateVerdict.Allow -> Unit
             }
@@ -601,24 +709,58 @@ class ChatRuntime(
         val autoApprove = runPolicy?.autoApproveWithinScope == true
         val requiresPermissionApproval = definition.requiresPermissionApproval &&
             access.permission == ToolPermissionMode.REQUEST_APPROVAL && !autoApprove
-        if (requiresPermissionApproval || gateConfirmReason != null || definition.userChoices.isNotEmpty()) {
-            if (autoApprove) {
-                if (gateConfirmReason != null) {
-                    val message = localizedText("安全闸要求人工确认，该触发器无法执行此操作", "The safety gate requires manual confirmation; this trigger cannot perform the action.")
-                    record = record.copy(status = ToolCallStatus.DENIED, error = message,
-                        displaySummary = message, updatedAt = System.currentTimeMillis())
-                    store.updateToolCall(record)
-                    return ToolResult("{\"error\":\"$message\"}", message, true)
+        if (autoApprove) {
+            if (gateConfirmReason != null) return tracked.reject(
+                ToolCallStatus.DENIED,
+                error = localizedText("安全闸要求人工确认，该触发器无法执行此操作", "The safety gate requires manual confirmation; this trigger cannot perform the action."),
+            )
+            definition.userChoices.firstOrNull()?.let { choice ->
+                tracked.update { copy(argumentsJson = choice.argumentsJson) }
+            }
+        } else if (requiresPermissionApproval || gateConfirmReason != null || definition.userChoices.isNotEmpty()) {
+            val decision = awaitApproval(tracked, requested, definition, gateConfirmReason, requiresPermissionApproval)
+            if (!decision.allowed) return tracked.reject(
+                ToolCallStatus.DENIED,
+                error = localizedText("未允许“${definition.title}”", "“${definition.title}” was not allowed"),
+                modelError = localizedText("用户拒绝了本次工具调用", "The user denied this tool call"),
+            )
+            if (definition.userChoices.isNotEmpty()) {
+                val choice = definition.userChoices.firstOrNull { it.id == decision.choiceId } ?: return tracked.reject(
+                    ToolCallStatus.DENIED,
+                    error = localizedText("未选择操作方式", "No operation mode was selected"),
+                )
+                tracked.update { copy(argumentsJson = choice.argumentsJson) }
+            }
+            if (decision.permanentlyAllowCapability && requiresPermissionApproval) {
+                try {
+                    requireNotNull(toolPermissions) { localizedText("工具授权存储不可用", "Tool permission storage is unavailable") }
+                        .setPermission(definition.providerId, ToolPermissionMode.FULL_ACCESS)
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    return tracked.reject(
+                        ToolCallStatus.FAILED,
+                        error = localizedText("未能保存“始终允许”设置，请重试", "Could not save the Always allow setting. Please try again."),
+                        modelError = localizedText("永久授权保存失败", "Failed to save permanent permission"),
+                    )
                 }
-                if (definition.userChoices.isNotEmpty()) {
-                    record = record.copy(argumentsJson = definition.userChoices.first().argumentsJson,
-                        updatedAt = System.currentTimeMillis())
-                    store.updateToolCall(record)
-                }
-            } else {
-            record = record.copy(status = ToolCallStatus.WAITING_APPROVAL, updatedAt = System.currentTimeMillis())
-            store.updateToolCall(record)
-            val waiter = CompletableDeferred<ToolApprovalDecision>()
+            }
+        }
+
+        // 用户可能在批准卡片等待期间关闭能力，执行前再次读取持久化状态。
+        return if (toolPermissions?.access(definition.providerId)?.enabled == false) tracked.rejectDisabled(definition) else null
+    }
+
+    private suspend fun awaitApproval(
+        tracked: TrackedToolCall,
+        requested: RequestedToolCall,
+        definition: ToolDefinition,
+        gateConfirmReason: String?,
+        requiresPermissionApproval: Boolean,
+    ): ToolApprovalDecision {
+        tracked.update { copy(status = ToolCallStatus.WAITING_APPROVAL) }
+        val record = tracked.record
+        val waiter = CompletableDeferred<ToolApprovalDecision>()
+        try {
             gate.withLock {
                 approvalWaiters[record.id] = waiter
                 mutableApprovals.update { it + (record.id to ToolApprovalRequest(
@@ -635,111 +777,44 @@ class ChatRuntime(
                     requiresPermissionApproval = requiresPermissionApproval,
                 )) }
             }
-            val decision = try {
-                waiter.await()
-            } catch (cancelled: CancellationException) {
-                record = record.copy(status = ToolCallStatus.CANCELLED, error = localizedText("等待确认时已停止", "Stopped while waiting for approval"),
-                    displaySummary = localizedText("已停止等待确认", "Stopped waiting for approval"), updatedAt = System.currentTimeMillis())
-                withContext(NonCancellable) { store.updateToolCall(record) }
-                throw cancelled
-            } finally {
+            return waiter.await()
+        } finally {
+            // 已取消的协程无法再等锁；不切到 NonCancellable，停止后批准卡片会永久留在界面上。
+            withContext(NonCancellable) {
                 gate.withLock {
                     approvalWaiters.remove(record.id)
                     mutableApprovals.update { it - record.id }
                 }
             }
-            if (!decision.allowed) {
-                val message = localizedText("未允许“${definition.title}”", "“${definition.title}” was not allowed")
-                record = record.copy(status = ToolCallStatus.DENIED, error = message,
-                    displaySummary = message, updatedAt = System.currentTimeMillis())
-                store.updateToolCall(record)
-                val errorContent = localizedText("用户拒绝了本次工具调用", "The user denied this tool call")
-                return ToolResult("{\"error\":\"$errorContent\"}", message, true)
-            }
-            if (definition.userChoices.isNotEmpty()) {
-                val choice = definition.userChoices.firstOrNull { it.id == decision.choiceId }
-                if (choice == null) {
-                    val message = localizedText("未选择操作方式", "No operation mode was selected")
-                    record = record.copy(status = ToolCallStatus.DENIED, error = message,
-                        displaySummary = message, updatedAt = System.currentTimeMillis())
-                    store.updateToolCall(record)
-                    return ToolResult("{\"error\":\"$message\"}", message, true)
-                }
-                record = record.copy(argumentsJson = choice.argumentsJson, updatedAt = System.currentTimeMillis())
-                store.updateToolCall(record)
-            }
-            if (decision.permanentlyAllowCapability && requiresPermissionApproval) {
-                try {
-                    requireNotNull(toolPermissions) { localizedText("工具授权存储不可用", "Tool permission storage is unavailable") }
-                        .setPermission(definition.providerId, ToolPermissionMode.FULL_ACCESS)
-                } catch (error: Exception) {
-                    val message = localizedText("未能保存“始终允许”设置，请重试", "Could not save the Always allow setting. Please try again.")
-                    record = record.copy(
-                        status = ToolCallStatus.FAILED,
-                        error = message,
-                        displaySummary = message,
-                        updatedAt = System.currentTimeMillis(),
-                    )
-                    store.updateToolCall(record)
-                    val errorContent = localizedText("永久授权保存失败", "Failed to save permanent permission")
-                    return ToolResult("{\"error\":\"$errorContent\"}", message, true)
-                }
-            }
-            }
         }
+    }
 
-        // 用户可能在批准卡片等待期间关闭能力，执行前再次读取持久化状态。
-        if (toolPermissions?.access(definition.providerId)?.enabled == false) {
-            val message = localizedText("“${definition.title}”已关闭", "“${definition.title}” is disabled")
-            record = record.copy(status = ToolCallStatus.DENIED, error = message,
-                displaySummary = message, updatedAt = System.currentTimeMillis())
+    /** 单次工具调用的持久化状态；每次变化立即落库，拒绝路径统一产出模型可解析的错误。 */
+    private inner class TrackedToolCall(record: ToolCallRecord) {
+        var record = record
+            private set
+
+        suspend fun update(change: ToolCallRecord.() -> ToolCallRecord) {
+            record = record.change().copy(updatedAt = System.currentTimeMillis())
             store.updateToolCall(record)
-            val errorContent = localizedText("能力已关闭", "Capability disabled")
-            return ToolResult("{\"error\":\"$errorContent\"}", message, true)
         }
 
-        record = record.copy(status = ToolCallStatus.EXECUTING, updatedAt = System.currentTimeMillis())
-        store.updateToolCall(record)
-        val toolStartedAt = System.currentTimeMillis()
-        AgentLog.i("Tool") { "tool_start run=${run.id} call=$recordId tool=${requested.toolId}" }
-        val result = try {
-            requireNotNull(tools).execute(
-                requested.copy(argumentsJson = record.argumentsJson),
-                ToolExecutionContext(
-                    run.conversationId,
-                    run.id,
-                    run.replyMessageId,
-                    userRequest,
-                    record.id,
-                ),
-            )
-        } catch (cancelled: CancellationException) {
-            record = record.copy(status = ToolCallStatus.CANCELLED, error = localizedText("工具执行已停止", "Tool execution stopped"),
-                displaySummary = localizedText("操作已停止", "Operation stopped"), updatedAt = System.currentTimeMillis())
-            withContext(NonCancellable) { store.updateToolCall(record) }
-            throw cancelled
-        } catch (error: Exception) {
-            val errorContent = localizedText("工具执行失败", "Tool execution failed")
-            ToolResult("{\"error\":\"$errorContent\"}", userFacingMessage(error), true)
+        suspend fun reject(
+            status: ToolCallStatus,
+            error: String,
+            summary: String = error,
+            modelError: String = error,
+            modelReason: String? = null,
+        ): ToolResult {
+            update { copy(status = status, error = error, displaySummary = summary) }
+            return ToolResult(toolErrorJson(modelError, modelReason), summary, true)
         }
-        record = record.copy(
-            status = if (result.isError) ToolCallStatus.FAILED else ToolCallStatus.SUCCEEDED,
-            result = result.content,
-            displaySummary = result.summary,
-            error = result.summary.takeIf { result.isError },
-            updatedAt = System.currentTimeMillis(),
+
+        suspend fun rejectDisabled(definition: ToolDefinition) = reject(
+            ToolCallStatus.DENIED,
+            error = localizedText("“${definition.title}”已关闭", "“${definition.title}” is disabled"),
+            modelError = localizedText("能力已关闭", "Capability disabled"),
         )
-        store.updateToolCall(record)
-        AgentLog.i("Tool") {
-            "tool_finish run=${run.id} call=$recordId tool=${requested.toolId} error=${result.isError} duration_ms=${System.currentTimeMillis() - toolStartedAt} result_chars=${result.content.length} images=${result.images.size}"
-        }
-        return result.copy(content = result.content.forModel(
-            toolCallId = record.id,
-            summary = result.summary,
-            // 设备截图旁的节点语义是理解和执行下一步所必需的数据，允许比普通网页摘录更大的内联片段。
-            inlineLimit = if (result.images.isEmpty()) MAX_INLINE_TOOL_RESULT_BYTES else 48_000,
-            excerptLimit = if (result.images.isEmpty()) TOOL_RESULT_EXCERPT_BYTES else 40_000,
-        ))
     }
 
     /**
@@ -936,6 +1011,7 @@ class ChatRuntime(
                 val image = try {
                     loader.loadImage(attachment)
                 } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
                     val reason = userFacingMessage(error, localizedText("文件不可用", "File unavailable"))
                     throw IllegalArgumentException(
                         localizedText(
@@ -990,6 +1066,31 @@ private fun String.takeUtf8Bytes(limit: Int): String {
         end += width
     }
     return substring(0, end)
+}
+
+/** 多数兼容服务只允许 system 出现在开头，运行时提示只能用 user 角色追加；必须标明来源，防止被当成用户的新指令。 */
+private fun runtimeHint(text: String) =
+    ChatTurn("user", localizedText("[运行时提示，不是新的用户指令：$text]", "[Runtime note, not a new user instruction: $text]"))
+
+/** 模型输出被长度截断时参数可能是残缺 JSON；返回 null 表示不可执行。 */
+private fun RequestedToolCall.argumentsOrNull(): JsonObject? =
+    runCatching { Json.parseToJsonElement(argumentsJson).jsonObject }.getOrNull()
+
+/**
+ * 统计“完全相同的调用得到完全相同的失败”连续出现的轮数。
+ * 成功调用、参数变化或失败内容变化都算有进展：等待界面超时会带回新的观察，属于正常轮询，不得干预。
+ */
+private class RepeatedFailures {
+    private var previous: List<Any>? = null
+    var count = 0
+        private set
+
+    fun record(calls: List<RequestedToolCall>, results: List<ToolResult>) {
+        if (!results.all(ToolResult::isError)) { previous = null; count = 0; return }
+        val current = calls.map { it.toolId to it.argumentsJson } + results.map(ToolResult::content)
+        count = if (current == previous) count + 1 else 1
+        previous = current
+    }
 }
 
 /** 只在单个 Run 内存在；每次持久化都转成不可变快照，避免 UI 丢失轮次边界。 */

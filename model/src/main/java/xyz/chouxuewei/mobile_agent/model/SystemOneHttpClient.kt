@@ -3,14 +3,12 @@ package xyz.chouxuewei.mobile_agent.model
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
@@ -19,8 +17,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -51,23 +47,12 @@ class SystemOneHttpClient(
     client: OkHttpClient? = null,
     private val retryDelayMs: Long = 400,
     private val clock: () -> Long = System::currentTimeMillis,
+    private val breaker: SystemOneBreaker = SystemOneBreaker(),
 ) {
-    private val http = client ?: OkHttpClient.Builder()
-        .connectTimeout(DecisionLimits.CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .readTimeout(DecisionLimits.READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .writeTimeout(DecisionLimits.WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .callTimeout(DecisionLimits.CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        // 决策端点第一版拒绝一切重定向：不把 Authorization 带到其它 origin，
-        // 也不让静默改址绕过用户的出站同意边界。
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
-
-    private val consecutiveFailures = AtomicInteger(0)
-    private val breakerOpenUntil = AtomicLong(0)
+    private val http = client ?: sharedClient
 
     suspend fun choose(request: DecisionChoiceRequest): DecisionOutcome {
-        if (clock() < breakerOpenUntil.get()) {
+        if (clock() < breaker.openUntil.get()) {
             return DecisionOutcome.Failed(DecisionFailureKind.CIRCUIT_OPEN)
         }
         val body = encodeRequest(request)
@@ -81,7 +66,7 @@ class SystemOneHttpClient(
             val outcome = execute(bytes)
             when {
                 outcome is DecisionOutcome.Accepted -> {
-                    consecutiveFailures.set(0)
+                    breaker.consecutiveFailures.set(0)
                     return outcome
                 }
                 outcome is DecisionOutcome.Failed && retryable(outcome.kind) -> {
@@ -108,8 +93,8 @@ class SystemOneHttpClient(
         if (failure == null || failure.kind == DecisionFailureKind.CIRCUIT_OPEN) return
         // 鉴权失败不计入熔断（配置问题，不是服务不可用）。
         if (failure.kind == DecisionFailureKind.AUTH) return
-        if (consecutiveFailures.incrementAndGet() >= DecisionLimits.BREAKER_FAILURE_THRESHOLD) {
-            breakerOpenUntil.set(clock() + DecisionLimits.BREAKER_COOLDOWN_MS)
+        if (breaker.consecutiveFailures.incrementAndGet() >= DecisionLimits.BREAKER_FAILURE_THRESHOLD) {
+            breaker.openUntil.set(clock() + DecisionLimits.BREAKER_COOLDOWN_MS)
         }
     }
 
@@ -142,17 +127,9 @@ class SystemOneHttpClient(
                 }
             }
             .build()
-        val response = try {
-            http.newCall(httpRequest).await()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (e: IOException) {
-            return ioFailure(e)
-        }
-        // 响应体读取（body.string()）同样会抛 IO/超时，必须纳入同一失败映射；
-        // 协程取消优先于 IO 语义，保证取消总是向上传播。
+        // 建连与读取响应体都可能抛 IO/超时，统一映射；协程取消优先于 IO 语义，保证取消总是向上传播。
         return try {
-            response.use { parseResponse(it, startedAt) }
+            http.newCall(httpRequest).await { parseResponse(it, startedAt) }
         } catch (e: IOException) {
             ioFailure(e)
         }
@@ -173,10 +150,11 @@ class SystemOneHttpClient(
             // 不读取/不回显错误响应正文，防止服务端信息泄漏到日志。
             return DecisionOutcome.Failed(statusToKind(status), httpStatus = status)
         }
-        val raw = response.body?.string() ?: ""
-        if (raw.length > DecisionLimits.MAX_RESPONSE_BYTES) {
+        val source = response.body?.source()
+        if (source?.request(DecisionLimits.MAX_RESPONSE_BYTES + 1L) == true) {
             return DecisionOutcome.Failed(DecisionFailureKind.BAD_RESPONSE, httpStatus = 200, detail = "oversized")
         }
+        val raw = source?.readUtf8().orEmpty()
         val latency = (clock() - startedAt).coerceAtLeast(0)
         return try {
             val root = json.parseToJsonElement(raw).jsonObject
@@ -231,25 +209,36 @@ class SystemOneHttpClient(
         else -> DecisionFailureKind.BAD_RESPONSE
     }
 
-    private suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
-        cont.invokeOnCancellation { cancel() }
-        enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (cont.isActive) cont.resumeWith(Result.failure(e))
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                if (cont.isActive) cont.resumeWith(Result.success(response))
-                else response.close()
-            }
-        })
-    }
-
     private companion object {
         val JSON = "application/json; charset=utf-8".toMediaType()
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
+        val sharedClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(DecisionLimits.CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .readTimeout(DecisionLimits.READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .writeTimeout(DecisionLimits.WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .callTimeout(DecisionLimits.CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                // 决策端点第一版拒绝一切重定向：不把 Authorization 带到其它 origin，
+                // 也不让静默改址绕过用户的出站同意边界。
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+        }
     }
 }
+
+/** 单个决策服务的熔断状态。 */
+class SystemOneBreaker {
+    internal val consecutiveFailures = AtomicInteger(0)
+    internal val openUntil = AtomicLong(0)
+}
+
+/** 应用每次裁决都会新建 Provider，熔断状态必须按服务跨实例共享，否则永远不会触发。 */
+private val sharedBreakers = ConcurrentHashMap<String, SystemOneBreaker>()
+
+/** 用户手动测试连接前调用：服务可能刚修好，不能被之前的失败挡住而连请求都不发。 */
+fun resetDecisionBreakers() = sharedBreakers.clear()
 
 /**
  * 专用后端 Provider：Laya 与 Jev 共用同一客户端，仅 endpoint/model/密钥不同。
@@ -262,7 +251,10 @@ class SystemOneDecisionProvider(
     apiKey: String?,
     client: OkHttpClient? = null,
 ) : DecisionProvider {
-    private val http = SystemOneHttpClient(baseUrl, model, apiKey, client)
+    private val http = SystemOneHttpClient(
+        baseUrl, model, apiKey, client,
+        breaker = sharedBreakers.computeIfAbsent("$backend $baseUrl $model") { SystemOneBreaker() },
+    )
 
     override suspend fun choose(request: DecisionChoiceRequest): DecisionOutcome =
         http.choose(request)

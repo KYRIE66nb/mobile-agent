@@ -2,10 +2,12 @@ package xyz.chouxuewei.mobile_agent.core
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -141,6 +143,45 @@ class AgentRunnerTest {
         assertEquals(TaskStatus.CANCELLED, runner.state.value.status)
         assertTrue(events.none { it.startsWith("execute") })
         assertEquals(listOf("open", "observe-0", "close"), events)
+    }
+
+    /** 设备连接内部的 withTimeout 也以取消异常出现，不能误报成用户取消。 */
+    @Test
+    fun deviceTimeoutWhileOpeningIsAFailureNotACancellation() = runBlocking {
+        val store = FakeStore()
+        val device = object : DeviceGateway by FakeDevice(mutableListOf()) {
+            override suspend fun openSession(mode: ExecutionMode): DeviceResult<ExecutionSession> =
+                withTimeout(20) { awaitCancellation() }
+        }
+        val runner = AgentRunner(QueueModel(mutableListOf(), mutableListOf()), device, store)
+
+        val result = runner.run(AgentRunRequest("task-open", "打开", ExecutionMode.MAIN_DISPLAY))
+
+        assertTrue(result.toString(), result is AgentRunResult.Failed)
+        assertEquals(TaskStatus.FAILED, store.tasks.getValue("task-open").status)
+    }
+
+    @Test
+    fun closeFailureNeitherEscapesNorLeavesTheRunnerBusy() = runBlocking {
+        val device = object : DeviceGateway by FakeDevice(mutableListOf()) {
+            override suspend fun closeSession(sessionId: String): DeviceResult<Unit> =
+                throw IllegalStateException("连接已断开")
+        }
+        val model = QueueModel(mutableListOf(), mutableListOf(Decision.Completed("一"), Decision.Completed("二")))
+        val runner = AgentRunner(model, device, FakeStore())
+
+        repeat(2) { index ->
+            val result = runner.run(AgentRunRequest("task-$index", "任务", ExecutionMode.MAIN_DISPLAY))
+            assertTrue(result.toString(), result is AgentRunResult.Failed)
+        }
+    }
+
+    @Test
+    fun stepLimitMessageMatchesTheAcceptedRange() {
+        val message = runCatching {
+            AgentRunRequest("task", "任务", ExecutionMode.MAIN_DISPLAY, maxSteps = 1_000)
+        }.exceptionOrNull()?.message.orEmpty()
+        assertTrue(message, message.contains("999"))
     }
 }
 

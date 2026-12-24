@@ -115,6 +115,7 @@ class DeviceOperationOverlayService : LifecycleService(), SavedStateRegistryOwne
     private var completionHold = false
     private var resizeHint: String? = null
     private var virtualScreenPreview: VirtualScreenPreview? = null
+    private var shownNotification: NotificationContent? = null
     private var conversationJob: Job? = null
     private var idleCollapseJob: Job? = null
 
@@ -555,9 +556,10 @@ class DeviceOperationOverlayService : LifecycleService(), SavedStateRegistryOwne
             } else initialY.coerceIn(bounds.top, (bounds.bottom - height).coerceAtLeast(bounds.top))
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
+        // 添加失败时不能留下未附着的视图，否则后续每次更新布局都会抛错且不再重试。
+        windows.addView(view, params)
         overlay = view
         layout = params
-        windows.addView(view, params)
     }
 
     private fun applyPresentation(previous: OverlayPresentation, dockEdgeOverride: DockEdge? = null) {
@@ -970,11 +972,9 @@ class DeviceOperationOverlayService : LifecycleService(), SavedStateRegistryOwne
         if (!persistentOverlay && !hasWork() && !completionHold) stopSelf()
     }
 
-    private fun notification(): android.app.Notification {
+    private fun notificationContent(): NotificationContent {
         val approval = approvals.firstOrNull()
         val question = questions.firstOrNull()
-        val interactionPending = approval != null || question != null
-        val channelId = if (interactionPending) INTERACTION_CHANNEL_ID else CHANNEL_ID
         val title = when {
             voiceInputState is VoiceInputState.Recording -> localizedText("Mobile Agent 正在录音", "Mobile Agent is recording")
             voiceInputState is VoiceInputState.Transcribing -> localizedText("Mobile Agent 正在转写语音", "Mobile Agent is transcribing speech")
@@ -995,11 +995,24 @@ class DeviceOperationOverlayService : LifecycleService(), SavedStateRegistryOwne
             persistentOverlay -> localizedText("悬浮按钮会在离开应用后保持可用", "The floating button remains available after you leave the app")
             else -> localizedText("正在准备后台控制", "Preparing background control")
         }
-        val builder = NotificationCompat.Builder(this, channelId)
+        return NotificationContent(
+            title = title,
+            text = content,
+            interactionId = approval?.callId ?: question?.id,
+            ongoing = persistentOverlay || hasWork(),
+            conversationId = conversationId,
+            stoppable = conversationId in activeConversations,
+        )
+    }
+
+    private fun notification(content: NotificationContent = notificationContent()): android.app.Notification {
+        shownNotification = content
+        val interactionPending = content.interactionId != null
+        val builder = NotificationCompat.Builder(this, if (interactionPending) INTERACTION_CHANNEL_ID else CHANNEL_ID)
             .setSmallIcon(R.drawable.lucide_brain_circuit)
-            .setContentTitle(title)
-            .setContentText(content)
-            .setOngoing(persistentOverlay || hasWork())
+            .setContentTitle(content.title)
+            .setContentText(content.text)
+            .setOngoing(content.ongoing)
             .setOnlyAlertOnce(!interactionPending)
             .setPriority(if (interactionPending) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
             .setCategory(if (interactionPending) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_SERVICE)
@@ -1009,8 +1022,7 @@ class DeviceOperationOverlayService : LifecycleService(), SavedStateRegistryOwne
                 openConversationIntent(),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             ))
-        val selected = conversationId
-        if (selected != null && selected in activeConversations) {
+        if (content.stoppable) {
             builder.addAction(
                 R.drawable.lucide_square,
                 localizedText("停止当前任务", "Stop current task"),
@@ -1019,7 +1031,7 @@ class DeviceOperationOverlayService : LifecycleService(), SavedStateRegistryOwne
                     1,
                     Intent(this, DeviceOperationOverlayService::class.java).apply {
                         action = ACTION_STOP
-                        putExtra(EXTRA_CONVERSATION_ID, selected)
+                        putExtra(EXTRA_CONVERSATION_ID, content.conversationId)
                     },
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 ),
@@ -1028,8 +1040,11 @@ class DeviceOperationOverlayService : LifecycleService(), SavedStateRegistryOwne
         return builder.build()
     }
 
+    /** 流式回复每次落库都会走到这里；内容没变时重发会反复响铃，还会耗尽系统的通知更新频率额度。 */
     private fun refreshNotification() {
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
+        val content = notificationContent()
+        if (content == shownNotification) return
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(content))
     }
 
     private fun openConversationIntent() = Intent(this, MainActivity::class.java).apply {
@@ -1132,6 +1147,14 @@ class DeviceOperationOverlayService : LifecycleService(), SavedStateRegistryOwne
         super.onDestroy()
     }
 
+    private data class NotificationContent(
+        val title: String,
+        val text: String,
+        val interactionId: String?,
+        val ongoing: Boolean,
+        val conversationId: String?,
+        val stoppable: Boolean,
+    )
     private data class OverlayStep(val title: String, val state: String, val detail: String)
     private enum class DockEdge { LEFT, RIGHT }
     private data class FullDragSession(var rawX: Float, var rawY: Float)

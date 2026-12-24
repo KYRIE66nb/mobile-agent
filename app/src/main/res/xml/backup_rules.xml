@@ -8,4 +8,7 @@
 <full-backup-content>
     <!-- 密文依赖本机 Keystore，迁移到其他设备后无法解密。 -->
     <exclude domain="file" path="datastore/model_settings.preferences_pb" />
+    <!-- 替身诊断含游戏画面截图，承诺只留在本机，不随系统备份外传。 -->
+    <exclude domain="file" path="subtimer_diag/" />
+    <exclude domain="file" path="subtimer_frames/" />
 </full-backup-content>

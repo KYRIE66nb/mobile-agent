@@ -320,4 +320,32 @@ class SystemOneHttpClientTest {
         assertEquals(DecisionBackend.LAYA, laya.backend)
         assertEquals(DecisionBackend.JEV, jev.backend)
     }
+
+    /** 应用每次裁决都会新建 Provider；状态不跨实例共享时熔断永远不会触发，每次都要等满全部超时。 */
+    @Test
+    fun `breaker and connection survive a new provider per decision`() = runBlocking {
+        fun decide() = runBlocking { layaDecisionProvider(server.url("/").toString(), "shared-model", null).choose(request()) }
+        repeat(2) { server.enqueue(ok()) }
+        repeat(2) { assertTrue(decide() is DecisionOutcome.Accepted) }
+        assertEquals(listOf(0, 1), List(2) { server.takeRequest().sequenceNumber })
+
+        repeat(10) { server.enqueue(MockResponse().setResponseCode(500)) }
+        repeat(DecisionLimits.BREAKER_FAILURE_THRESHOLD) { decide() }
+        val sent = server.requestCount
+        assertEquals(DecisionFailureKind.CIRCUIT_OPEN, (decide() as DecisionOutcome.Failed).kind)
+        assertEquals(sent, server.requestCount)
+        // 熔断按服务隔离：另一个模型不受影响。
+        val other = layaDecisionProvider(server.url("/").toString(), "other-model", null).choose(request())
+        assertEquals(DecisionFailureKind.SERVER, (other as DecisionOutcome.Failed).kind)
+        // 手动测试连接会重置熔断，必须真正发出请求。
+        resetDecisionBreakers()
+        assertEquals(DecisionFailureKind.SERVER, (decide() as DecisionOutcome.Failed).kind)
+    }
+
+    @Test
+    fun `oversized response is rejected without reading it all`() = runBlocking {
+        server.enqueue(MockResponse().setBody(" ".repeat(DecisionLimits.MAX_RESPONSE_BYTES * 8)))
+        val outcome = client().choose(request()) as DecisionOutcome.Failed
+        assertEquals("oversized", outcome.detail)
+    }
 }
