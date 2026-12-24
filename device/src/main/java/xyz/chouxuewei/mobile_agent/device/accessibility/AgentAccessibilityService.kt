@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -93,7 +94,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     /** 每次重新取目标显示的节点，不缓存 Android 节点或退回主屏窗口。 */
     private fun nodes(displayId: Int, windowId: Int? = null): List<AccessibilityNodeInfo> {
-        check(Build.VERSION.SDK_INT >= 30 && displayId >= 0) { localizedText("无有效的显示目标", "No valid display target.") }
+        if (Build.VERSION.SDK_INT < 30 || displayId < 0) throw IllegalStateException(localizedText("无有效的显示目标", "No valid display target."))
         // 浏览器节点可能来自系统缓存；每次识别必须重新读取，不能把上次的占位文字当成当前输入。
         if (Build.VERSION.SDK_INT >= 33) clearCache()
         val result = mutableListOf<AccessibilityNodeInfo>()
@@ -152,7 +153,7 @@ class AgentAccessibilityService : AccessibilityService() {
      * 默认排除自身窗口，再按“焦点、活动、层级”选择应用窗口；桌面桥可显式包含本 App。
      */
     fun focusedApplicationWindow(displayId: Int, excludeOwnPackage: Boolean = true): AccessibilityWindowTarget? {
-        check(Build.VERSION.SDK_INT >= 30 && displayId >= 0) { localizedText("无有效的显示目标", "No valid display target.") }
+        if (Build.VERSION.SDK_INT < 30 || displayId < 0) throw IllegalStateException(localizedText("无有效的显示目标", "No valid display target."))
         val windows = windowsOnAllDisplays.get(displayId).orEmpty()
         return try {
             windows.mapIndexedNotNull { index, window ->
@@ -181,7 +182,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     /** Android 14 起可直接截取目标窗口；其它悬浮层不会进入返回的像素。 */
     suspend fun captureWindow(target: AccessibilityWindowTarget): AccessibilityWindowCapture {
-        check(Build.VERSION.SDK_INT >= 34) { localizedText("窗口截图需要 Android 14 或更高版本", "Window screenshots require Android 14 or later.") }
+        if (Build.VERSION.SDK_INT < 34) throw IllegalStateException(localizedText("窗口截图需要 Android 14 或更高版本", "Window screenshots require Android 14 or later."))
         val result = awaitScreenshot { callback -> takeScreenshotOfWindow(target.id, mainExecutor, callback) }
         val buffer = result.hardwareBuffer
         return try {
@@ -193,7 +194,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     /** Android 11 起可截取整块显示，包含状态栏与悬浮层；系统对同一窗口/显示有最短间隔限制。 */
     suspend fun captureDisplay(displayId: Int): Bitmap {
-        check(Build.VERSION.SDK_INT >= 30) { localizedText("屏幕截图需要 Android 11 或更高版本", "Display screenshots require Android 11 or later.") }
+        if (Build.VERSION.SDK_INT < 30) throw IllegalStateException(localizedText("屏幕截图需要 Android 11 或更高版本", "Display screenshots require Android 11 or later."))
         val result = awaitScreenshot { callback -> takeScreenshot(displayId, mainExecutor, callback) }
         val buffer = result.hardwareBuffer
         return try {
@@ -204,6 +205,7 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /** 系统偶尔不回调（例如服务正在重连）；没有上限会让设备会话的锁一直被占用。 */
+    @RequiresApi(30)
     private suspend fun awaitScreenshot(request: (TakeScreenshotCallback) -> Unit): ScreenshotResult =
         withTimeoutOrNull(CALLBACK_TIMEOUT_MS) {
             suspendCancellableCoroutine { continuation ->
@@ -221,6 +223,7 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         } ?: throw IllegalStateException(localizedText("系统没有返回截图", "The system did not return a screenshot."))
 
+    @RequiresApi(30)
     private suspend fun decodeHardwareBuffer(result: ScreenshotResult): Bitmap =
         withContext(Dispatchers.Default) {
             val hardwareBitmap = checkNotNull(Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)) {
@@ -315,7 +318,7 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     suspend fun performGesture(displayId: Int, strokes: List<GestureStroke>) {
-        require(Build.VERSION.SDK_INT >= 30) { localizedText("复杂手势需要 Android 11 或更高版本", "Complex gestures require Android 11 or later.") }
+        if (Build.VERSION.SDK_INT < 30) throw IllegalArgumentException(localizedText("复杂手势需要 Android 11 或更高版本", "Complex gestures require Android 11 or later."))
         require(strokes.isNotEmpty() && strokes.size <= 10) { localizedText("一次手势需要 1 到 10 条轨迹", "A gesture requires 1 to 10 paths.") }
         require(strokes.sumOf { it.points.size } <= 500) { localizedText("一次手势最多允许 500 个轨迹点", "A gesture may contain at most 500 points.") }
         require(strokes.maxOf { it.startTimeMs + it.durationMs } <= 10_000) { localizedText("一次手势最长为 10 秒", "A gesture can last at most 10 seconds.") }
