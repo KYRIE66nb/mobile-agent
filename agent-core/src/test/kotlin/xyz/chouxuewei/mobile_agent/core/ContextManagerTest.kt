@@ -135,4 +135,17 @@ class ContextManagerTest {
         store.add(MessageRole.USER,"不可截断的当前请求".repeat(1000))
         assertTrue(runCatching { manager.prepare("c",Long.MAX_VALUE,ContextPolicy(2048,512),"smaller",gateway()) }.isFailure)
     }
+    /** 分块估算是逐段累加的；长单词和 Emoji 横跨片段边界时，既不能低估超出预算，也不能丢字。 */
+    @Test fun chunkedSummaryRequestsStayWithinBudgetAndLoseNothing()=runBlocking {
+        val body=buildString { repeat(1_200) { append("identifier${it}WithoutAnySpaces").append("，中文说明🙂 {\"k\":$it}\n") } }
+        val store=MemoryConversationStore().apply {
+            add(MessageRole.USER,body); add(MessageRole.ASSISTANT,"好"); repeat(3) { add(MessageRole.USER,"继续$it"); add(MessageRole.ASSISTANT,"好") }
+        }
+        val manager=ContextManager(store) { "" }; val requests=mutableListOf<ChatRequest>()
+        manager.prepare("c",Long.MAX_VALUE,policy,"test",gateway(requests::add),manual=true)
+        assertTrue("requests=${requests.size}",requests.size>1)
+        requests.forEach { assertTrue(manager.estimate(it.messages)<=policy.inputBudget) }
+        val sent=requests.joinToString("") { it.messages.last().content }.replace(Regex("\\[续接消息 \\d+]\n"),"")
+        repeat(1_200) { assertTrue("missing $it",sent.contains("{\"k\":$it}")) }
+    }
 }

@@ -59,7 +59,12 @@ data class ToolDefinition(
     val resultLifetime: ToolResultLifetime = ToolResultLifetime.PERSISTENT,
     /** 关闭后仍受能力开关控制，但不会进入通用工具授权流程。 */
     val requiresPermissionApproval: Boolean = true,
-)
+) {
+    /** 同一次执行内工具定义不变，估算值随实例缓存。 */
+    internal val estimatedTokens: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        estimateText(id) + estimateText(description) + estimateText(inputSchema) + 12
+    }
+}
 
 data class ToolInvocationChoice(
     val id: String,
