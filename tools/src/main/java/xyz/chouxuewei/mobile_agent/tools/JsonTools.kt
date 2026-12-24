@@ -1,6 +1,7 @@
 package xyz.chouxuewei.mobile_agent.tools
 
 import xyz.chouxuewei.mobile_agent.core.localizedText
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -21,7 +22,13 @@ private val LOCALIZED_SCHEMA_TEXT = Regex(
  * 工具参数结构最终必须是合法 JSON，不能把 Kotlin 的 localizedText 调用原样塞进字符串。
  * 这里先选择系统语言对应的说明，再编码成 JSON 字符串并校验完整结构。
  */
-internal fun localizedJsonSchema(schema: String): String {
+internal fun localizedJsonSchema(schema: String): String =
+    localizedSchemas.getOrPut(localizedText("zh", "en") to schema) { resolveJsonSchema(schema) }
+
+/** 工具定义在每个模型步骤和每次工具调用时都会重新求值；原始文本是固定的几十条常量，只需各解析一次。 */
+private val localizedSchemas = ConcurrentHashMap<Pair<String, String>, String>()
+
+private fun resolveJsonSchema(schema: String): String {
     val localized = LOCALIZED_SCHEMA_TEXT.replace(schema) { match ->
         val chinese = TOOL_JSON.decodeFromString<String>(match.groupValues[1])
         val english = TOOL_JSON.decodeFromString<String>(match.groupValues[2])
@@ -42,13 +49,18 @@ internal inline fun toolResult(block: () -> ToolResult): ToolResult = try {
     // 停止按钮依赖取消异常向运行时传播；工具不能把它误报为普通执行失败。
     throw cancelled
 } catch (error: Exception) {
-    val message = error.message ?: localizedText("工具执行失败", "Tool execution failed")
-    ToolResult(
-        content = JsonObject(mapOf("error" to kotlinx.serialization.json.JsonPrimitive(message))).toString(),
-        summary = toolErrorSummary(message),
-        isError = true,
-    )
+    errorResult(error.message ?: localizedText("工具执行失败", "Tool execution failed"))
+} catch (_: OutOfMemoryError) {
+    // 用户文件大小不可控；单个文档读不下只应让这次调用失败，不能带崩整个应用。
+    errorResult(localizedText("内容过大，手机内存不足以处理", "The content is too large for the available memory."))
 }
+
+@PublishedApi
+internal fun errorResult(message: String) = ToolResult(
+    content = JsonObject(mapOf("error" to kotlinx.serialization.json.JsonPrimitive(message))).toString(),
+    summary = toolErrorSummary(message),
+    isError = true,
+)
 
 /** 工具内容保留原始错误供模型调整参数，卡片只展示用户可以理解和处理的说明。 */
 internal fun toolErrorSummary(message: String): String = when {
@@ -59,7 +71,8 @@ internal fun toolErrorSummary(message: String): String = when {
         message.contains("会话已关闭") -> localizedText("本次手机操作已结束，需要重新开始", "This phone operation ended and must be started again.")
     message.contains("package", ignoreCase = true) || message.contains("包名") ||
         message.contains("启动入口") -> localizedText("无法识别目标应用，请重新获取应用列表", "The target app was not recognized. Get the app list again.")
-    message.contains("Root") -> localizedText("请先在通用设置中授予 Root 权限", "Grant Root access in General settings first.")
+    // 只匹配“没有权限”；命令超时、Shell 断开等消息也会提到 Root，但重新授权解决不了。
+    message.contains("Root 权限") || message.contains("Root access") -> localizedText("请先在通用设置中授予 Root 权限", "Grant Root access in General settings first.")
     message.contains("通知使用权") || message.contains("通知访问设置") ||
         message.contains("notification access", ignoreCase = true) ->
         localizedText("请先在系统设置中授予通知使用权", "Grant notification access in system settings first.")

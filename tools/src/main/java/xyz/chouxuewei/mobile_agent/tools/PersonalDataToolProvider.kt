@@ -19,7 +19,6 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
-import kotlinx.serialization.json.putJsonObject
 import xyz.chouxuewei.mobile_agent.core.RequestedToolCall
 import xyz.chouxuewei.mobile_agent.core.ToolDefinition
 import xyz.chouxuewei.mobile_agent.core.ToolExecutionContext
@@ -27,6 +26,17 @@ import xyz.chouxuewei.mobile_agent.core.ToolProvider
 import xyz.chouxuewei.mobile_agent.core.ToolResult
 import xyz.chouxuewei.mobile_agent.core.ToolSideEffect
 import xyz.chouxuewei.mobile_agent.core.localizedText
+
+/**
+ * 号码按数字比较，忽略空格与横线。查询带文字时只比姓名：“张三”去掉非数字后是空串，
+ * 会匹配所有号码并把整本通讯录交给模型。
+ */
+internal fun matchesPhoneContact(query: String, name: String, number: String): Boolean {
+    if (query.isEmpty() || name.contains(query, ignoreCase = true)) return true
+    if (query.any(Char::isLetter)) return false
+    val digits = query.filter(Char::isDigit)
+    return digits.isNotEmpty() && digits in number.filter(Char::isDigit)
+}
 
 /**
  * 个人数据集成：联系人/日历查询。
@@ -115,8 +125,7 @@ class PersonalDataToolProvider(context: Context) : ToolProvider {
                 while (cursor.moveToNext()) {
                     val name = cursor.getString(0) ?: continue
                     val number = cursor.getString(1) ?: continue
-                    if (query.isNotEmpty() && !name.contains(query, true) &&
-                        !number.filter(Char::isDigit).contains(query.filter(Char::isDigit).ifEmpty { "" })) continue
+                    if (!matchesPhoneContact(query, name, number)) continue
                     entries.getOrPut(name) { sortedSetOf() } += number
                 }
             }
