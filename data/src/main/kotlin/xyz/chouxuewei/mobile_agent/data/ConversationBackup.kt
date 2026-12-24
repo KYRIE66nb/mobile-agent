@@ -1,5 +1,9 @@
 package xyz.chouxuewei.mobile_agent.data
 
+import xyz.chouxuewei.mobile_agent.core.MessageRole
+import xyz.chouxuewei.mobile_agent.core.MessageStatus
+import xyz.chouxuewei.mobile_agent.core.RunStatus
+import xyz.chouxuewei.mobile_agent.core.ToolCallStatus
 import xyz.chouxuewei.mobile_agent.core.localizedText
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -64,6 +68,10 @@ internal object ConversationBackup {
             runCatching { decodeRow(row.jsonObject) }.getOrNull()
         }
 
+    /** 校验枚举取值：未知值抛错并由 [rows] 丢弃该行，否则导入后每次读取这段对话都会崩溃。 */
+    private inline fun <reified T : Enum<T>> enumName(o: JsonObject, key: String): String =
+        enumValueOf<T>(o[key]!!.jsonPrimitive.content).name
+
     private fun encodeConversation(e: ConversationEntity) = buildJsonObject {
         put("id", e.id); put("title", e.title); put("createdAt", e.createdAt); put("updatedAt", e.updatedAt)
         put("draft", e.draft); put("attachments", e.attachments); put("reasoningEffort", e.reasoningEffort)
@@ -92,9 +100,9 @@ internal object ConversationBackup {
         id = o["id"]!!.jsonPrimitive.content,
         conversationId = o["conversationId"]!!.jsonPrimitive.content,
         sequence = o["sequence"]!!.jsonPrimitive.longOrNull ?: 0L,
-        role = o["role"]!!.jsonPrimitive.content,
+        role = enumName<MessageRole>(o, "role"),
         text = o["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-        status = o["status"]!!.jsonPrimitive.content,
+        status = enumName<MessageStatus>(o, "status"),
         createdAt = o["createdAt"]!!.jsonPrimitive.longOrNull ?: 0L,
         attachments = o["attachments"]?.jsonPrimitive?.contentOrNull ?: "[]",
         version = o["version"]?.jsonPrimitive?.longOrNull ?: 1L,
@@ -115,7 +123,7 @@ internal object ConversationBackup {
         conversationId = o["conversationId"]!!.jsonPrimitive.content,
         triggerMessageId = o["triggerMessageId"]!!.jsonPrimitive.content,
         replyMessageId = o["replyMessageId"]!!.jsonPrimitive.content,
-        status = o["status"]!!.jsonPrimitive.content,
+        status = enumName<RunStatus>(o, "status"),
         model = o["model"]?.jsonPrimitive?.contentOrNull.orEmpty(),
         startedAt = o["startedAt"]!!.jsonPrimitive.longOrNull ?: 0L,
         finishedAt = o["finishedAt"]?.jsonPrimitive?.longOrNull,
@@ -137,7 +145,7 @@ internal object ConversationBackup {
         replyMessageId = o["replyMessageId"]!!.jsonPrimitive.content,
         toolId = o["toolId"]!!.jsonPrimitive.content,
         argumentsJson = o["argumentsJson"]?.jsonPrimitive?.contentOrNull ?: "{}",
-        status = o["status"]!!.jsonPrimitive.content,
+        status = enumName<ToolCallStatus>(o, "status"),
         result = o["result"]?.jsonPrimitive?.contentOrNull,
         displaySummary = o["displaySummary"]?.jsonPrimitive?.contentOrNull,
         error = o["error"]?.jsonPrimitive?.contentOrNull,

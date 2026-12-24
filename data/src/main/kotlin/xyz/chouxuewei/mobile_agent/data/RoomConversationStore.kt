@@ -90,17 +90,9 @@ class RoomConversationStore internal constructor(private val database: AgentData
     }
     override suspend fun recoverInterrupted() = database.withTransaction {
         val now = System.currentTimeMillis()
-        val runError = localizedText(
-            "上次运行意外中断，内容未重新发送",
-            "The previous run was interrupted; its content was not sent again.",
-        )
-        val toolError = localizedText(
-            "上次操作意外中断，未自动重试",
-            "The previous operation was interrupted and was not retried automatically.",
-        )
-        dao.interruptRuns(now, runError)
-        dao.interruptMessages(runError)
-        dao.interruptToolCalls(now, toolError)
+        dao.interruptRuns(now, interruptedRunError())
+        dao.interruptMessages(interruptedRunError())
+        dao.interruptToolCalls(now, interruptedToolError())
     }
     override suspend fun snapshot(id: String) = dao.snapshot(id)?.record()
     override suspend fun publishSnapshot(snapshot: ContextSnapshot): Boolean = database.withTransaction {
@@ -167,7 +159,7 @@ class RoomConversationStore internal constructor(private val database: AgentData
 
     /** 导入备份 JSON；已存在的行（同主键）跳过，孤儿明细不挂到同名 id 的旧会话下。返回实际插入条数。 */
     suspend fun importBackupJson(raw: String): BackupReport = database.withTransaction {
-        val bundle = ConversationBackup.decode(raw)
+        val bundle = ConversationBackup.decode(raw).withInterruptedWorkSettled()
         val insertedConvs = dao.importConversations(bundle.conversations).count { it >= 0 }
         val validConvIds = bundle.conversations.map { it.id }.toSet()
             .intersect(dao.conversations().map { it.id }.toSet())
@@ -188,6 +180,34 @@ class RoomConversationStore internal constructor(private val database: AgentData
         )
     }
 }
+
+private fun interruptedRunError() = localizedText(
+    "上次运行意外中断，内容未重新发送",
+    "The previous run was interrupted; its content was not sent again.",
+)
+private fun interruptedToolError() = localizedText(
+    "上次操作意外中断，未自动重试",
+    "The previous operation was interrupted and was not retried automatically.",
+)
+
+/**
+ * 备份可能在回复进行中导出，这些行在本机没有对应的执行者。原样导入会让会话一直被视为执行中，
+ * 直到重启前既不能继续也不能删除，因此与启动恢复一致地落成“已中断”。
+ */
+internal fun ConversationBackup.Bundle.withInterruptedWorkSettled(now: Long = System.currentTimeMillis()) = copy(
+    messages = messages.map {
+        if (it.status !in setOf(MessageStatus.QUEUED.name, MessageStatus.GENERATING.name)) it
+        else it.copy(status = MessageStatus.INTERRUPTED.name, error = interruptedRunError())
+    },
+    runs = runs.map {
+        if (it.status != RunStatus.GENERATING.name) it
+        else it.copy(status = RunStatus.INTERRUPTED.name, finishedAt = now, error = interruptedRunError())
+    },
+    toolCalls = toolCalls.map {
+        if (it.status !in setOf(ToolCallStatus.RECEIVED.name, ToolCallStatus.WAITING_APPROVAL.name, ToolCallStatus.EXECUTING.name)) it
+        else it.copy(status = ToolCallStatus.INTERRUPTED.name, error = interruptedToolError(), updatedAt = now)
+    },
+)
 
 internal fun encodeAttachments(values: List<AttachmentRef>): String = buildJsonArray { values.forEach {
     add(buildJsonObject {

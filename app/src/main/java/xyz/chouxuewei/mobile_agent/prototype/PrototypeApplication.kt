@@ -31,6 +31,7 @@ import xyz.chouxuewei.mobile_agent.tools.ToolCatalog
 import xyz.chouxuewei.mobile_agent.tools.ToolPermissionRepository
 import xyz.chouxuewei.mobile_agent.attachments.AttachmentManager
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.MutableStateFlow
 import xyz.chouxuewei.mobile_agent.core.AgentLog
@@ -264,15 +265,18 @@ class PrototypeApplication : Application() {
     }
 
     suspend fun exportBackup(uri: android.net.Uri) {
-        val json = conversations.exportBackupJson()
-        contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-            ?: error(localizedText("无法写入所选位置", "Could not write to the selected location."))
+        withContext(Dispatchers.IO) {
+            val json = conversations.exportBackupJson()
+            // “w” 从 Android 10 起不保证截断：覆盖更长的旧备份会残留尾部，导致文件不再是有效 JSON。
+            contentResolver.openOutputStream(uri, "wt")?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                ?: error(localizedText("无法写入所选位置", "Could not write to the selected location."))
+        }
     }
 
-    suspend fun importBackup(uri: android.net.Uri): RoomConversationStore.BackupReport {
+    suspend fun importBackup(uri: android.net.Uri): RoomConversationStore.BackupReport = withContext(Dispatchers.IO) {
         val raw = contentResolver.openInputStream(uri)?.use { String(it.readBytes(), Charsets.UTF_8) }
             ?: error(localizedText("无法读取所选文件", "Could not read the selected file."))
-        return conversations.importBackupJson(raw)
+        conversations.importBackupJson(raw)
     }
 
     /** 保留策略入口：删除早于指定天数的登记产物（文件与索引一起移除），聊天里的产物卡片随后显示为已失效。 */
