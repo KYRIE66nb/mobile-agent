@@ -2,7 +2,7 @@ package xyz.chouxuewei.mobile_agent.device.accessibility
 
 import android.view.accessibility.AccessibilityNodeInfo
 
-/** 收集窗口内可见节点；调用方负责统一回收列表与根节点。 */
+/** 收集窗口内可见节点；调用方用 [recycleWindow] 统一回收列表与根节点。 */
 internal fun collectVisibleNodes(
     node: AccessibilityNodeInfo,
     into: MutableList<AccessibilityNodeInfo>,
@@ -14,6 +14,12 @@ internal fun collectVisibleNodes(
         if (into.size >= max) return
         node.getChild(index)?.let { collectVisibleNodes(it, into, max) }
     }
+}
+
+/** 根节点可见时也在列表里，而 Android 12L 及更早版本重复回收同一对象会抛异常。 */
+internal fun recycleWindow(root: AccessibilityNodeInfo, nodes: List<AccessibilityNodeInfo>) {
+    nodes.forEach { it.recycle() }
+    if (nodes.none { it === root }) root.recycle()
 }
 
 internal fun nodeMatchesAny(node: AccessibilityNodeInfo, matchTexts: List<String>): Boolean {
