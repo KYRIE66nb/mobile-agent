@@ -36,23 +36,24 @@ class RoomConversationStore internal constructor(private val database: AgentData
         reasoningEffort: String?,
     ) = dao.draft(id, text, encodeAttachments(attachments), reasoningEffort)
     override suspend fun messages(id: String) = dao.messages(id).map(MessageEntity::record)
+    override suspend fun nextQueuedMessage(id: String) = dao.nextQueuedMessage(id)?.record()
 
     override suspend fun enqueue(id: String, text: String, attachments: List<AttachmentRef>): Message = database.withTransaction {
         val c = requireNotNull(dao.conversation(id))
-        val history = dao.messages(id)
+        val lastSequence = dao.lastSequence(id)
         // 为回复预留相邻序号，即使多个补充已排队，回复仍位于对应用户消息之后。
-        val m = Message(UUID.randomUUID().toString(), id, (history.maxOfOrNull { it.sequence } ?: 0) + 2,
+        val m = Message(UUID.randomUUID().toString(), id, (lastSequence ?: 0) + 2,
             MessageRole.USER, text, MessageStatus.QUEUED, System.currentTimeMillis(), attachments)
         dao.save(m.entity())
         val firstTitle = text.take(28).ifBlank { if (attachments.any(AttachmentRef::isImage)) localizedText("图片对话", "Image conversation") else localizedText("新对话", "New conversation") }
         // 标题可能是在另一种系统语言下创建的，判断占位标题时同时兼容中英文旧数据。
-        dao.save(c.copy(title = if (history.isEmpty() && c.title in setOf("新对话", "New conversation")) firstTitle else c.title,
+        dao.save(c.copy(title = if (lastSequence == null && c.title in setOf("新对话", "New conversation")) firstTitle else c.title,
             draft = "", attachments = "[]", reasoningEffort = null, updatedAt = m.createdAt))
         m
     }
     override suspend fun beginRun(id: String, triggerId: String, model: String): Run = database.withTransaction {
         check(dao.activeCount(id) == 0) { localizedText("这段对话已有正在执行的回复", "This conversation already has a response in progress.") }
-        val trigger = dao.messages(id).first { it.id == triggerId }
+        val trigger = dao.messagesByIds(listOf(triggerId)).single()
         check(trigger.status == MessageStatus.QUEUED.name)
         dao.save(trigger.copy(status = MessageStatus.COMPLETE.name, version = trigger.version + 1))
         val now = System.currentTimeMillis()
