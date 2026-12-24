@@ -1,6 +1,5 @@
 package xyz.chouxuewei.mobile_agent.core
 
-import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -8,6 +7,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
@@ -21,7 +21,7 @@ data class AgentRunRequest(
     init {
         require(taskId.isNotBlank()) { localizedText("任务 ID 不能为空", "Task ID cannot be empty.") }
         require(instruction.isNotBlank()) { localizedText("任务指令不能为空", "Task instructions cannot be empty.") }
-        require(maxSteps in 1..999) { localizedText("步骤上限必须在 1..100 之间", "The step limit must be between 1 and 100.") }
+        require(maxSteps in 1..999) { localizedText("步骤上限必须在 1..999 之间", "The step limit must be between 1 and 999.") }
         require(stepTimeoutMs in 100..300_000) { localizedText("单步超时必须在 100..300000 毫秒之间", "The per-step timeout must be between 100 and 300000 milliseconds.") }
     }
 }
@@ -90,14 +90,13 @@ class AgentRunner(
                 )
             }
             return persist(request, outcome)
-        } catch (_: CancellationException) {
-            val result = AgentRunResult.Cancelled(mutableState.value.stepsExecuted)
-            withContext(NonCancellable) {
-                saveTask(request, TaskStatus.CANCELLED, localizedText("任务已取消", "Task cancelled"))
-            }
-            publish(request, TaskStatus.CANCELLED, result.stepsExecuted, localizedText("任务已取消", "Task cancelled"))
-            return result
         } catch (error: Exception) {
+            // 设备连接等内部超时同样以取消异常出现；只有任务自身被取消才算“已取消”。
+            if (!currentCoroutineContext().isActive) {
+                return withContext(NonCancellable) {
+                    persist(request, AgentRunResult.Cancelled(mutableState.value.stepsExecuted))
+                }
+            }
             return persist(
                 request,
                 AgentRunResult.Failed(
@@ -107,7 +106,11 @@ class AgentRunner(
             )
         } finally {
             withContext(NonCancellable) {
-                session?.let { device.closeSession(it.id) }
+                // 兜底关闭失败既不能掩盖任务结果，也不能让 running 停在占用状态，否则之后的任务全部返回 Busy。
+                session?.let { open ->
+                    runCatching { device.closeSession(open.id) }
+                        .onFailure { AgentLog.w("Runner", it) { "session_close_failed task=${request.taskId}" } }
+                }
             }
             activeTaskId = null
             running.set(false)
