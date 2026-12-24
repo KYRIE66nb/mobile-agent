@@ -575,6 +575,7 @@ class DeviceToolProvider(
             ?.takeIf(String::isNotEmpty)
         val packageName =
             value["package_name"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
+        val target = ScreenTarget(text = text, viewId = viewId, packageName = packageName)
         requireBatch(text != null || viewId != null || packageName != null) {
             localizedText("wait_until 至少需要 target_text、target_view_id 或 package_name", "wait_until requires at least one of target_text, target_view_id, or package_name.")
         }
@@ -584,14 +585,7 @@ class DeviceToolProvider(
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
             currentCoroutineContext().ensureActive()
-            val observation = inspectForBatch(session)
-            val matched = (packageName == null || observation.foregroundPackage == packageName) &&
-                    (viewId == null || observation.nodes.any { it.viewId == viewId }) &&
-                    (text == null || observation.nodes.any { node ->
-                        listOf(node.text, node.contentDescription, node.hintText)
-                            .filterNotNull().any { it.contains(text, ignoreCase = true) }
-                    })
-            if (matched == expectPresent) return
+            if (target.reached(inspectForBatch(session), expectPresent)) return
             if (System.currentTimeMillis() >= deadline) {
                 throw BatchStepFailure(localizedText("等待界面状态超时", "Timed out waiting for the screen state."))
             }
@@ -682,11 +676,10 @@ class DeviceToolProvider(
             observation?.let { put("observation", Json.parseToJsonElement(it.content)) }
         }.toString()
         val summary = when {
-            failure != null -> "批量操作在第 ${requireNotNull(failedStep) + 1} 步停止：${
-                toolErrorSummary(
-                    failure
-                )
-            }"
+            failure != null -> localizedText(
+                "批量操作在第 ${requireNotNull(failedStep) + 1} 步停止：${toolErrorSummary(failure)}",
+                "The batch stopped at step ${failedStep + 1}: ${toolErrorSummary(failure)}",
+            )
 
             observationFailure != null -> localizedText("操作已执行，但最终界面识别失败", "The action ran, but the final screen inspection failed.")
             else -> localizedText("已连续执行 ${completed.size} 个手机步骤", "Completed ${completed.size} consecutive phone steps")
@@ -836,6 +829,7 @@ class DeviceToolProvider(
         require(text != null || nodeRef != null || packageName != null) {
             localizedText("text、node_ref、package_name 至少提供一个", "Provide at least one of text, node_ref, or package_name.")
         }
+        val target = ScreenTarget(text = text, nodeRef = nodeRef, packageName = packageName)
         val expectPresent = args["state"]?.jsonPrimitive?.contentOrNull != "absent"
         val timeoutMs = int(args, "timeout_ms", 5_000).coerceIn(0, 10_000)
         val intervalMs = int(args, "interval_ms", 500).coerceIn(200, 2_000)
@@ -844,14 +838,7 @@ class DeviceToolProvider(
             // 轮询期间只读节点，条件达成或超时时才生成一张要发给模型的截图。
             when (val result = gateway.inspect(session)) {
                 is DeviceResult.Success -> {
-                    val value = result.value
-                    val matched = (packageName == null || value.foregroundPackage == packageName) &&
-                            (nodeRef == null || value.nodes.any { it.ref.value == nodeRef }) &&
-                            (text == null || value.nodes.any { node ->
-                                listOf(node.text, node.contentDescription, node.hintText)
-                                    .filterNotNull().any { it.contains(text, ignoreCase = true) }
-                            })
-                    if (matched == expectPresent) return finalWaitObservation(
+                    if (target.reached(result.value, expectPresent)) return finalWaitObservation(
                         session,
                         if (expectPresent) localizedText("界面目标已出现", "Screen target appeared") else localizedText("界面目标已消失", "Screen target disappeared"),
                         text,
@@ -1080,6 +1067,31 @@ class DeviceToolProvider(
     )
 
     private class BatchStepFailure(message: String) : IllegalStateException(message)
+
+    private class ScreenTarget(
+        private val text: String? = null,
+        viewId: String? = null,
+        private val nodeRef: String? = null,
+        private val packageName: String? = null,
+    ) {
+        // 识别结果只把 view_id 的末段交给模型，两边都按末段比较，否则拿着返回值等待永远不会命中。
+        private val viewId = viewId?.substringAfterLast('/')
+
+        fun reached(observation: Observation, expectPresent: Boolean): Boolean {
+            val present = (packageName == null || observation.foregroundPackage == packageName) &&
+                    (viewId == null || observation.nodes.any { it.viewId?.substringAfterLast('/') == viewId }) &&
+                    (nodeRef == null || observation.nodes.any { it.ref.value == nodeRef }) &&
+                    (text == null || observation.nodes.any { node ->
+                        listOf(node.text, node.contentDescription, node.hintText)
+                            .filterNotNull().any { it.contains(text, ignoreCase = true) }
+                    })
+            if (expectPresent) return present
+            // 页面切换的瞬间可能读不到窗口或节点；没有读到不等于目标已经消失。
+            val readable = (packageName == null || observation.foregroundPackage != null) &&
+                    (observation.nodes.isNotEmpty() || (text == null && viewId == null && nodeRef == null))
+            return readable && !present
+        }
+    }
 
     private companion object {
         val BATCH_ACTIONS = setOf(
