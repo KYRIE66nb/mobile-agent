@@ -8,40 +8,41 @@ import android.app.PendingIntent
 import android.app.Service
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
-import android.util.DisplayMetrics
 import android.view.WindowManager
 import java.io.File
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import xyz.chouxuewei.mobile_agent.MainActivity
 import xyz.chouxuewei.mobile_agent.core.AgentLog
-import xyz.chouxuewei.mobile_agent.core.substitution.DotClassifier
 import xyz.chouxuewei.mobile_agent.core.substitution.DotState
 import xyz.chouxuewei.mobile_agent.core.substitution.LaunchEvent
 import xyz.chouxuewei.mobile_agent.core.substitution.SceneVerdict
-import xyz.chouxuewei.mobile_agent.core.substitution.SideTimer
-import xyz.chouxuewei.mobile_agent.core.substitution.SubstitutionEngine
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerConfig
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerEvent
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerServiceState
 import xyz.chouxuewei.mobile_agent.core.substitution.TimerSide
-import xyz.chouxuewei.mobile_agent.core.substitution.evaluateScene
 import xyz.chouxuewei.mobile_agent.device.accessibility.AgentAccessibilityService
 import xyz.chouxuewei.mobile_agent.device.capture.AccessibilityFrameSource
 import xyz.chouxuewei.mobile_agent.device.capture.FrameAccess
@@ -49,118 +50,126 @@ import xyz.chouxuewei.mobile_agent.device.capture.projection.ProjectionCapture
 import xyz.chouxuewei.mobile_agent.prototype.PrototypeApplication
 
 /**
+ * 前台事件的查询起点。首次取两分钟；之后只查上次查询以来的增量（重叠 10s 容忍事件迟到），
+ * 休眠多久就补查多久，不会漏掉期间的切换。墙钟被调回时起点会落在未来而永远查空，退回首查窗口。
+ */
+internal fun usageQueryStart(nowMs: Long, lastQueryMs: Long?): Long =
+    if (lastQueryMs == null || lastQueryMs > nowMs) nowMs - 120_000 else lastQueryMs - 10_000
+
+/**
  * 替身计时前台服务：持有 MediaProjection 采集会话 + 检测引擎 + 悬浮窗。
  * 只做本地观察/推断/计时——不注入输入、不联网、不读内存。
+ *
+ * 线程约定：会话状态只在主线程改写；采集线程只跑 [onFrame]，读到的字段一律 @Volatile，
+ * 识别状态由 [SubstitutionDetector] 自己加锁。
  */
 class SubstitutionTimerService : Service() {
 
     data class UiState(
-        val state: TimerServiceState = TimerServiceState.DISABLED,
         val detail: String = "",
-        val selfTimer: SideTimer = SideTimer(TimerSide.SELF),
-        val enemyTimer: SideTimer = SideTimer(TimerSide.ENEMY),
         val selfDots: Int = -1,
         val enemyDots: Int = -1,
-        /** 帧流存活（最近有帧到达）与 HUD 有效是两个独立状态，不能混成一个看门狗条件。 */
-        val captureAlive: Boolean = false,
+        /** HUD 有效与帧流存活是两个独立状态，不能混成一个看门狗条件。 */
         val hudValid: Boolean = false,
         val gameInForeground: Boolean = false,
-        val showSelf: Boolean = true,
-        /** 投影通道下自家悬浮窗正压在豆排上——读数可能被遮挡污染。 */
-        val overlayOverlap: Boolean = false,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    /** 会话级协程（状态/配置监听、看门狗、前台轮询、刷新）：随会话结束整体取消，重开不会叠加。 */
+    private var session: CoroutineScope? = null
+    /** 从受理 START 到收尾完成；启动过程中的重复 START/STOP 也据此裁决。 */
+    private var started = false
+    private var lastStartId = 0
+
+    /** 当前投影与采集。停止/切通道时先置空再 stop：回调据此识别"已不是当前会话"并忽略。 */
+    private var projection: MediaProjection? = null
     private var capture: ProjectionCapture? = null
     /** 无障碍截屏兜底通道：录屏抢投影时启用，与 MediaProjection 完全独立。 */
     private var a11ySource: AccessibilityFrameSource? = null
-    /** 切通道时 suppress capture 的"正常停止"回调——不能当会话丢失处理。 */
-    private var suppressCaptureClose = false
-    private var projectionCallback: android.media.projection.MediaProjection.Callback? = null
+    /** 后台期捕获死亡的挂起标记：回前台时优先切无障碍兜底再丢会话。 */
+    private var captureDead = false
+    private var starvation = CaptureStarvation(rebindOnly = false)
+    /** 当前帧源通道标识（诊断记录用）：projection | a11y。 */
+    @Volatile private var captureChannel = CHANNEL_PROJECTION
     /** 采集线程最近一帧到达时刻——VirtualDisplay 被系统夺走时帧流静默，靠它兜底。 */
     @Volatile private var lastFrameAt = 0L
-    private var captureRestarts = 0
-    private var captureRestartWindowStart = 0L
-    private var projection: android.media.projection.MediaProjection? = null
-    /** 引擎非线程安全：帧观察/暂停/重置/换边/重建统一走 engineLock 串行执行。 */
-    @Volatile private var engine: SubstitutionEngine? = null
-    private val engineLock = Any()
-    private var config: TimerConfig? = null
-    /** VirtualDisplay 参数（onCapturedContentResize 重建用）。 */
-    private var captureDpi = 0
-    /** 当前帧源通道标识（诊断记录用）：projection | a11y。 */
-    @Volatile private var captureChannel = "projection"
-    /** 帧几何版本：尺寸变化说明通道/旋转/内容尺寸变了——旧布局证据作废。 */
-    private var lastFrameW = 0
-    private var lastFrameH = 0
-    /** 最近一次帧访问口（悬浮窗遮挡判定用；帧像素生命周期不跨回调，只读宽高）。 */
-    @Volatile private var lastAccess: FrameAccess? = null
+
+    @Volatile private var config: TimerConfig? = null
+    @Volatile private var detector: SubstitutionDetector? = null
     /** 本地诊断记录器：仅在用户开启 diagnosticsEnabled 时创建。 */
-    private var diag: DiagnosticRecorder? = null
-    private var overlay: SubstitutionOverlay? = null
-    private var foregroundWatch: Job? = null
-    private var ticker: Job? = null
-    private var started = false
+    @Volatile private var diag: DiagnosticRecorder? = null
+    @Volatile private var overlay: SubstitutionOverlay? = null
+    /** 待确认的校准底图：下一次前台轮询确认当时仍在游戏里才发布。 */
+    @Volatile private var previewCandidate: Bitmap? = null
+    /** 刷新请求：采集线程出结果即唤醒刷新循环，不必等下一个节拍。 */
+    private val renderRequests = Channel<Unit>(Channel.CONFLATED)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_START -> handleStart(intent)
+            ACTION_STOP -> stopSession()
+            else -> if (started) handleSessionAction(intent) else stopSelf(startId)
+        }
+        // 投影令牌随进程失效，系统重建出来的空服务无事可做
+        return START_NOT_STICKY
+    }
+
+    private fun handleSessionAction(intent: Intent?) {
+        when (intent?.action) {
             ACTION_PAUSE -> pauseSession()
             ACTION_RESUME -> resumeSession()
             ACTION_RESET -> {
-                AgentLog.i(TAG) { "manual reset engine=${engine != null} started=$started" }
-                synchronized(engineLock) {
-                    // 重置=修正语义：暂停态也一并解除，否则基线永不重建看起来像"不再计算"
-                    if (engine?.paused == true) {
-                        engine?.resume()
-                        SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Resume)
-                        updateNotification()
-                    }
-                    engine?.cancelTimer(TimerSide.SELF)
-                    engine?.cancelTimer(TimerSide.ENEMY)
-                    engine?.resetBaseline("manual_reset")
-                }
+                AgentLog.i(TAG) { "manual reset" }
+                detector?.reset()
+                leavePausedState()
                 pushState(detail = "已重置计时，重新建立基线")
-                publishTimers()
+                requestRender()
             }
             ACTION_DIAG_MARK -> {
-                val kind = intent?.getStringExtra(EXTRA_DIAG_MARK) ?: "mark"
+                val kind = intent.getStringExtra(EXTRA_DIAG_MARK) ?: "mark"
                 AgentLog.i(TAG) { "diag mark=$kind diag=${diag != null}" }
+                val (geoW, geoH) = detector?.frameSize() ?: (0 to 0)
                 diag?.record(
                     atMs = SystemClock.elapsedRealtime(), clock = "elapsedRealtime",
-                    channel = captureChannel, geoW = lastFrameW, geoH = lastFrameH,
+                    channel = captureChannel, geoW = geoW, geoH = geoH,
                     scene = "", battle = false,
                     selfCount = null, enemyCount = null, mark = kind,
                 )
                 pushState(detail = if (kind == "missed") "已标记：刚才漏了" else "已标记：刚才错了")
             }
             ACTION_SWAP -> {
-                val cfg = config
-                if (cfg != null) {
-                    // 显式选边：EXTRA_SELF_LEFT=true → 我方在左（swapSides=false）
-                    val selfOnLeft = intent?.getBooleanExtra(EXTRA_SELF_LEFT, !cfg.swapSides)
-                        ?: !cfg.swapSides
-                    val targetSwap = !selfOnLeft
-                    if (targetSwap != cfg.swapSides) {
-                        val app = application as PrototypeApplication
-                        scope.launch { app.substitutionSettings.setSwapSides(targetSwap) }
-                    }
-                    AgentLog.i(TAG) { "side select selfOnLeft=$selfOnLeft swapSides=$targetSwap" }
-                    pushState(detail = if (selfOnLeft) "我方在左 · 敌方在右" else "我方在右 · 敌方在左")
+                val cfg = config ?: return
+                // 显式选边：EXTRA_SELF_LEFT=true → 我方在左（swapSides=false）
+                val selfOnLeft = intent.getBooleanExtra(EXTRA_SELF_LEFT, !cfg.swapSides)
+                val targetSwap = !selfOnLeft
+                if (targetSwap != cfg.swapSides) {
+                    val app = application as PrototypeApplication
+                    scope.launch { app.substitutionSettings.setSwapSides(targetSwap) }
                 }
+                AgentLog.i(TAG) { "side select selfOnLeft=$selfOnLeft swapSides=$targetSwap" }
+                pushState(detail = if (selfOnLeft) "我方在左 · 敌方在右" else "我方在右 · 敌方在左")
             }
-            ACTION_STOP -> stopSession(userInitiated = true)
-            else -> stopSelf()
         }
-        return START_STICKY
     }
 
     private fun handleStart(intent: Intent) {
         if (started) return // 幂等：多次 START 复用同一会话
+        // 令牌一次性：送达即视为已消费。启动失败还留着，下次打开 App 会反复拿死令牌重试而不再弹授权
+        SubstitutionTimerCoordinator.dropPendingConsent()
         // FGS 契约：无论授权结果如何都必须先 startForeground，否则系统按超时杀进程
-        startForegroundWithNotification()
+        try {
+            startForegroundWithNotification()
+        } catch (t: Throwable) {
+            // API 34+ 授权已失效（锁屏/被抢占）时这里直接抛 SecurityException，不接住就是闪退
+            AgentLog.e(TAG, t) { "startForeground rejected" }
+            endSession("录屏授权已失效，请重新授权") {
+                SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.PermissionDenied)
+            }
+            return
+        }
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val data = if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -169,501 +178,328 @@ class SubstitutionTimerService : Service() {
         }
         if (resultCode != Activity.RESULT_OK || data == null) {
             AgentLog.w(TAG) { "consent invalid: code=$resultCode data=${data != null}" }
-            pushState(detail = "录屏授权被拒绝")
-            SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.PermissionDenied)
-            stopSelf()
+            endSession("录屏授权被拒绝") {
+                SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.PermissionDenied)
+            }
             return
         }
-        val app = application as PrototypeApplication
-        scope.launch {
-            config = app.substitutionSettings.current()
-            val cfg = config ?: return@launch
+        started = true
+        _uiState.value = UiState()
+        getSystemService(NotificationManager::class.java)?.cancel(NOTICE_ID)
+        val session = CoroutineScope(SupervisorJob() + Dispatchers.Main).also { this.session = it }
+        session.launch {
             try {
-                val manager = getSystemService(MediaProjectionManager::class.java)
-                val proj = manager.getMediaProjection(resultCode, data)
-                    ?: error("MediaProjection 创建失败")
-                projection = proj
-                // 官方要求：创建捕获前先注册停止回调
-                val cb = object : android.media.projection.MediaProjection.Callback() {
-                    override fun onStop() {
-                        // 统一走裁决链：先无障碍兜底、后台则挂起回前台再判——
-                        // 系统收回投影≠会话终结（录屏抢占/息屏都会触发）
-                        onCaptureClosed("系统已停止屏幕共享")
-                    }
-                    override fun onCapturedContentResize(width: Int, height: Int) {
-                        // 内容尺寸变化（旋转/分辨率切换）：resize 存活 VD，不重复消费一次性授权
-                        AgentLog.i(TAG) { "captured content resized ${width}x$height" }
-                        capture?.resize(width, height, captureDpi)
-                    }
-                    override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
-                        // 内容不可见（息屏/受保护页面）：帧流会静默——记录供帧流看门狗裁决
-                        AgentLog.i(TAG) { "captured content visible=$isVisible" }
-                    }
-                }
-                projectionCallback = cb
-                proj.registerCallback(cb, null)
-                synchronized(engineLock) {
-                    engine = SubstitutionEngine(cfg, clock = SystemClock::elapsedRealtime)
-                }
-                diag = if (cfg.diagnosticsEnabled) {
-                    DiagnosticRecorder(
-                        File(filesDir, "subtimer_diag"),
-                        io = { block -> scope.launch(Dispatchers.IO) { block() } },
-                    )
-                } else null
-                if (diag != null) AgentLog.i(TAG) { "diagnostics enabled: local records only" }
-                SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.PermissionGranted)
-                if (cfg.calibrated) {
-                    SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Calibrated)
-                    pushState(detail = "等待进入目标游戏")
-                } else {
-                    pushState(detail = "请在设置页完成豆槽校准后开始识别")
-                }
-                overlay = SubstitutionOverlay(this@SubstitutionTimerService, app.substitutionSettings)
-                startCapture(proj)
-                startForegroundWatch()
-                startTicker()
-                startCaptureWatchdog()
-                started = true
-                SubstitutionTimerCoordinator.onServiceStarted()
-                // 协调器状态机是唯一事实源：服务只镜像，不再各推各的状态
-                scope.launch {
-                    SubstitutionTimerCoordinator.state.collect { s ->
-                        if (s != _uiState.value.state) {
-                            AgentLog.i(TAG) { "state ${_uiState.value.state} -> $s" }
-                        }
-                        _uiState.update { it.copy(state = s) }
-                        updateNotification()
-                    }
-                }
-                // 配置变更热更新：仅检测相关字段变化才重建引擎（悬浮窗位置等不触发）
-                scope.launch {
-                    app.substitutionSettings.config.collect { newCfg ->
-                        val old = config
-                        config = newCfg
-                        if (old != null && !old.calibrated && newCfg.calibrated &&
-                            _uiState.value.gameInForeground
-                        ) {
-                            // 游戏中完成校准：立即重评估前台状态，不必等离开再回来
-                            SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.GameForeground)
-                            scope.launch { overlay?.show() }
-                        }
-                        if (old != null && old.swapSides != newCfg.swapSides) {
-                            // 换边：身份归属翻转，旧计时/基线全部作废重建
-                            synchronized(engineLock) {
-                                engine?.cancelTimer(TimerSide.SELF)
-                                engine?.cancelTimer(TimerSide.ENEMY)
-                                engine?.resetBaseline("side_swap")
-                            }
-                            publishTimers()
-                        }
-                        if (old == null || old.layout != newCfg.layout ||
-                            old.tuning != newCfg.tuning || old.cooldownMs != newCfg.cooldownMs
-                        ) {
-                            // 重建引擎时结转在途计时（含 prevTimer 链/备选截止）——
-                            // 改校准/调参不再清零计时；clock 必须保持 elapsedRealtime 域
-                            val carried = synchronized(engineLock) { engine?.carriedTimers() ?: emptyMap() }
-                            synchronized(engineLock) {
-                                engine = SubstitutionEngine(
-                                    newCfg, clock = SystemClock::elapsedRealtime, carried = carried,
-                                )
-                            }
-                            publishTimers()
-                        }
-                        if (old == null || old.diagnosticsEnabled != newCfg.diagnosticsEnabled) {
-                            diag = if (newCfg.diagnosticsEnabled && diag == null) {
-                                DiagnosticRecorder(
-                                    File(filesDir, "subtimer_diag"),
-                                    io = { block -> scope.launch(Dispatchers.IO) { block() } },
-                                )
-                            } else if (!newCfg.diagnosticsEnabled) {
-                                diag?.close(); null
-                            } else diag
-                        }
-                    }
-                }
+                openSession(session, resultCode, data)
+            } catch (e: CancellationException) {
+                throw e // 启动途中被停止，收尾已由停止方完成
             } catch (t: Throwable) {
-                pushState(detail = "采集启动失败：${t.message}")
-                SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Failed(t.message ?: "start failed"))
+                AgentLog.e(TAG, t) { "session start failed" }
+                endSession("采集启动失败：${t.message}", notice = true) {
+                    SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Failed(t.message ?: "start failed"))
+                }
             }
         }
     }
 
-    private fun startCapture(proj: android.media.projection.MediaProjection) {
-        val wm = getSystemService(WindowManager::class.java)
-        val metrics = DisplayMetrics()
-        if (Build.VERSION.SDK_INT >= 30) {
-            wm.currentWindowMetrics.bounds.let {
-                metrics.widthPixels = it.width(); metrics.heightPixels = it.height()
+    private suspend fun openSession(session: CoroutineScope, resultCode: Int, data: Intent) {
+        val settings = (application as PrototypeApplication).substitutionSettings
+        val cfg = settings.current().also { config = it }
+        val proj = getSystemService(MediaProjectionManager::class.java).getMediaProjection(resultCode, data)
+            ?: error("MediaProjection 创建失败")
+        projection = proj
+        // 官方要求：创建捕获前先注册停止回调（handler=null → 回调在主线程）
+        proj.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                // 统一走裁决链：先无障碍兜底、后台则挂起回前台再判——
+                // 系统收回投影≠会话终结（录屏抢占/息屏都会触发）
+                if (projection === proj) onCaptureLost("系统已停止屏幕共享")
             }
-            metrics.densityDpi = resources.displayMetrics.densityDpi
-        } else {
-            @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(metrics)
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                // 内容尺寸变化（旋转/分辨率切换）：resize 存活 VD，不重复消费一次性授权
+                AgentLog.i(TAG) { "captured content resized ${width}x$height" }
+                capture?.resize(width, height, resources.displayMetrics.densityDpi)
+            }
+            override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                // 内容不可见（息屏/受保护页面）：帧流会静默——记录供帧流看门狗裁决
+                AgentLog.i(TAG) { "captured content visible=$isVisible" }
+            }
+        }, null)
+        detector = SubstitutionDetector(cfg, clock = SystemClock::elapsedRealtime)
+        diag = newRecorder(cfg)
+        SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.PermissionGranted)
+        if (cfg.calibrated) SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Calibrated)
+        pushState(detail = standbyDetail(cfg))
+        overlay = SubstitutionOverlay(this, settings)
+        startCapture(proj)
+        startForegroundWatch(session)
+        startRenderLoop(session)
+        startCaptureWatchdog(session)
+        // 协调器状态机是唯一事实源：服务只跟随它刷新通知与悬浮窗，不另存一份状态
+        session.launch {
+            SubstitutionTimerCoordinator.state.collect {
+                updateNotification()
+                requestRender()
+            }
         }
-        lastFrameAt = SystemClock.elapsedRealtime()
-        captureDpi = metrics.densityDpi
-        captureChannel = "projection"
-        capture = ProjectionCapture().also { c ->
-            c.start(
-                proj,
-                metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
-                onFrame = ::onFrame,
-                onClosed = { reason -> onCaptureClosed(reason) },
-            )
-        }
+        session.launch { settings.config.collect(::onConfigChanged) }
     }
 
-    /** 后台期捕获死亡的挂起标记：回前台时优先切无障碍兜底再丢会话。 */
-    private var captureDead = false
+    private fun standbyDetail(cfg: TimerConfig): String = when {
+        cfg.gamePackage.isBlank() -> "尚未选择目标游戏，请在设置页选择"
+        cfg.calibrated -> "等待进入目标游戏"
+        else -> "请在设置页完成豆槽校准后开始识别"
+    }
+
+    /** 设置热更新：识别相关的取舍在 [SubstitutionDetector.applyConfig]，悬浮窗位置等变化不影响识别。 */
+    private fun onConfigChanged(new: TimerConfig) {
+        val old = config ?: return
+        config = new
+        detector?.applyConfig(new)
+        if (old.diagnosticsEnabled != new.diagnosticsEnabled) diag = newRecorder(new)
+        if (old.gamePackage.isBlank() != new.gamePackage.isBlank()) pushState(detail = standbyDetail(new))
+        if (!old.calibrated && new.calibrated && _uiState.value.gameInForeground) {
+            // 游戏中完成校准：立即重评估前台状态，不必等离开再回来
+            SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.GameForeground)
+            overlay?.show()
+        }
+        requestRender()
+    }
+
+    private fun newRecorder(cfg: TimerConfig): DiagnosticRecorder? {
+        if (!cfg.diagnosticsEnabled) return null
+        AgentLog.i(TAG) { "diagnostics enabled: local records only" }
+        val app = application as PrototypeApplication
+        // 用进程级作用域：会话结束时已排队的记录仍要写完
+        return DiagnosticRecorder(
+            File(filesDir, "subtimer_diag"),
+            io = { block -> app.applicationScope.launch(diagnosticsIo) { block() } },
+        )
+    }
+
+    private fun startCapture(proj: MediaProjection) {
+        val screen = getSystemService(WindowManager::class.java).realScreenSize()
+        val source = ProjectionCapture()
+        captureChannel = CHANNEL_PROJECTION
+        starvation = CaptureStarvation(rebindOnly = Build.VERSION.SDK_INT >= 34)
+        source.start(
+            proj, screen.x, screen.y, resources.displayMetrics.densityDpi,
+            onFrame = ::onFrame,
+            onClosed = { reason -> scope.launch { if (capture === source) onCaptureLost(reason) } },
+        )
+        capture = source
+    }
 
     /** 捕获会话关闭：令牌真死前先看无障碍兜底能不能接住（录屏共存），不行才丢会话。 */
-    private fun onCaptureClosed(reason: String) {
-        if (suppressCaptureClose) return
-        scope.launch {
-            if (started && Build.VERSION.SDK_INT >= 34 &&
-                AgentAccessibilityService.connected != null) {
-                AgentLog.w(TAG) { "projection lost ($reason), switching to a11y capture" }
-                switchToA11yCapture()
-            } else if (started && !_uiState.value.gameInForeground) {
-                // 后台/息屏时捕获死亡（投影被系统收走、屏幕不渲染）是常态，
-                // 无障碍此刻多半还没重连——先挂起，回前台由前台监听裁决
-                captureDead = true
-                AgentLog.w(TAG) {
-                    "capture lost in background ($reason), deferred " +
-                        "(a11y=${AgentAccessibilityService.connected != null})"
-                }
-                pushState(detail = "捕获已断开，回到游戏时自动恢复")
-            } else {
-                onSessionLost(reason)
-            }
+    private fun onCaptureLost(reason: String) {
+        if (canUseA11yCapture()) {
+            AgentLog.w(TAG) { "projection lost ($reason), switching to a11y capture" }
+            switchToA11yCapture()
+        } else if (!watchingGame()) {
+            // 后台/息屏时捕获死亡（投影被系统收走、屏幕不渲染）是常态，
+            // 无障碍此刻多半还没重连——先挂起，回前台由前台监听裁决
+            captureDead = true
+            AgentLog.w(TAG) { "capture lost in background ($reason), deferred" }
+            pushState(detail = "捕获已断开，回到游戏时自动恢复")
+        } else {
+            onSessionLost(reason)
         }
     }
 
+    /** 游戏在前台且屏幕亮着。息屏不产生前台切换事件，只看前台包名会把息屏期间的断流误判成会话已死。 */
+    private fun watchingGame(): Boolean = _uiState.value.gameInForeground &&
+        getSystemService(PowerManager::class.java)?.isInteractive != false
+
     /** 采集线程回调：监视中按 frameIntervalMs 采样判定；缩略预览帧节流产出供校准页。 */
-    private var lastSampleAt = 0L
-    private var lastObservedLogAt = 0L
-
     private fun onFrame(access: FrameAccess) {
-        lastFrameAt = SystemClock.elapsedRealtime()
-        lastAccess = access
-        val cfg = config ?: return
-        val eng = engine ?: return
-        val monitoring = synchronized(engineLock) { !eng.paused } &&
-            uiState.value.state == TimerServiceState.MONITORING
-        val inGame = _uiState.value.gameInForeground
-
-        // 预览帧只在"游戏在前台"时产出：离开游戏即冻结，保住最后一帧游戏画面供校准；
-        // 校准页开着(2fps)比监视中(1fps)刷新快。离开游戏且无预览需求 → 整帧不处理。
         val now = SystemClock.elapsedRealtime()
-        if (!inGame && !previewEnabled) return
-        if (inGame && now - lastPreviewAt > if (previewEnabled) 500 else 1000) {
+        lastFrameAt = now
+        val detector = detector ?: return
+        // 只处理"游戏在前台"的帧：离开游戏预览即冻结，保住最后一帧游戏画面供校准
+        if (!_uiState.value.gameInForeground) return
+        // 校准页依赖这最后一帧，没人看也得产出；已校准后只为重新标定备用，放慢以省整帧拷贝
+        val previewInterval = when {
+            previewEnabled -> 500
+            config?.calibrated == true -> 3000
+            else -> 1000
+        }
+        if (now - lastPreviewAt > previewInterval) {
             lastPreviewAt = now
-            publishPreview(access.snapshot(PREVIEW_WIDTH))
+            previewCandidate = access.snapshot(PREVIEW_WIDTH) // 旧帧交给 GC：Compose 可能仍持有引用，不能 recycle
         }
-        if (!monitoring) return
-        // 按配置采样间隔节流：投影帧率(~160fps)远高于检测需求
-        if (now - lastSampleAt < cfg.frameIntervalMs) return
-        lastSampleAt = now
+        if (SubstitutionTimerCoordinator.state.value != TimerServiceState.MONITORING) return
+        val frame = detector.observe(access, now, overlayInFrame(access.width, access.height)) ?: return
 
-        // 几何版本检查：帧尺寸变化 = 通道切换/旋转/内容尺寸变了——
-        // 旧布局证据作废，先重建基线再喂新帧（旧帧不会污染新状态）
-        if (access.width != lastFrameW || access.height != lastFrameH) {
-            AgentLog.i(TAG) {
-                "geometry changed ${lastFrameW}x$lastFrameH -> ${access.width}x${access.height} ($captureChannel)"
-            }
-            if (lastFrameW != 0) {
-                synchronized(engineLock) { eng.resetBaseline("geometry_changed") }
-            }
-            lastFrameW = access.width; lastFrameH = access.height
-        }
-
-        val classifier = classifierOf(cfg)
-        val cellDiag = AgentLog.enabled && now - lastObservedLogAt > 2000
-        val diagOn = diag != null
-        fun readSide(side: TimerSide): List<DotState>? {
-            val marks = StringBuilder()
-            val states = if (diagOn) ArrayList<String>() else null
-            val cells = DotRowCounting.readCells(
-                access, physicalCells(cfg, side, access.width, access.height),
-                classifier, side, cfg.tuning.sampleGrid, cfg.tuning.cellInnerFraction,
-                masked = overlayMask(access),
-            ) { result ->
-                val c = when (result.state) {
-                    DotState.LIT -> 'L'; DotState.EMPTY -> 'E'; DotState.UNKNOWN -> 'U'
-                }
-                if (cellDiag) {
-                    marks.append(c + "(%.2f/%.2f)".format(result.litRatio, result.dimRatio)).append(' ')
-                }
-                states?.add(c.toString())
-            }
-            if (cellDiag) AgentLog.d(TAG) { "cells $side=${marks.trim()}" }
-            cellStates[side] = states
-            return cells
-        }
-
-        val selfCells = readSide(TimerSide.SELF)
-        val enemyCells = readSide(TimerSide.ENEMY)
-        // 战斗场景门控：只信豆色之外的 HUD 锚点证据；锚点未标定 → UNVERIFIED
-        // 不否决（转场整排消失由引擎 collapse 规则兜底）。
-        val anchorSamples = cfg.layout.hudAnchors.map { a ->
-            val r = a.rect.toPixel(0, 0, access.width, access.height)
-            access.sample(r[0], r[1], r[2], r[3], cfg.tuning.sampleGrid)
-        }
-        val scene = evaluateScene(cfg.layout.hudAnchors, anchorSamples)
-        val battle = scene != SceneVerdict.NOT_BATTLE
-        val result = synchronized(engineLock) { eng.onCells(selfCells, enemyCells, now, battle) }
-        val events = result.events
-        val selfCount = result.counts[TimerSide.SELF]
-        val enemyCount = result.counts[TimerSide.ENEMY]
+        val events = frame.result.events
+        val selfCount = frame.result.counts[TimerSide.SELF]
+        val enemyCount = frame.result.counts[TimerSide.ENEMY]
+        val before = _uiState.value
         _uiState.update {
             it.copy(
                 selfDots = selfCount ?: -1,
                 enemyDots = enemyCount ?: -1,
                 // 锚点配置后 hudValid 只反映真实 HUD 证据；
                 // 未标定时沿用"至少一侧计数有效"的弱信号并在状态文案明示未验证
-                hudValid = when (scene) {
+                hudValid = when (frame.scene) {
                     SceneVerdict.BATTLE -> true
                     SceneVerdict.NOT_BATTLE -> false
                     SceneVerdict.UNVERIFIED -> selfCount != null || enemyCount != null
                 },
+                detail = events.fold(it.detail) { detail, e -> eventDetail(e) ?: detail },
             )
         }
-        diag?.record(
+        // 先上屏再做取证：计时起算后不能等诊断的像素拷贝
+        if (events.isNotEmpty() || _uiState.value != before) requestRender()
+        for (e in events) AgentLog.i(TAG) { "event $e" }
+        diag?.let { recordDiagnostics(it, access, frame, now) }
+    }
+
+    private fun eventDetail(e: TimerEvent): String? = when (e) {
+        is TimerEvent.AmbiguousDrop ->
+            if (e.reason == "collapse") "豆行整排消失（疑似转场），未计时"
+            else "疑似豆数变化（触发时刻不可知），未自动计时"
+        is TimerEvent.MultiDrop -> "一次掉多豆/连续扣豆，未计时"
+        is TimerEvent.GainFlickerIgnored -> "涨豆后瞬间掉豆（疑似奥义清豆），未计时"
+        is TimerEvent.CooldownDrop -> "冷却期内出现其他扣豆（已记备选结束点）"
+        is TimerEvent.TimerRetracted -> "计时被新证据推翻（${e.reason}），已恢复上一计时"
+        else -> null
+    }
+
+    /**
+     * 诊断取证（仅开启诊断时）：每帧记观察序列；事件时刻另存豆槽 1:1 小块与整屏缩略图，
+     * "替身没算"纠纷时能直接回看分类器当时的输入。像素拷贝必须在回调线程内同步完成：
+     * 底层 Image/Bitmap 在 onFrame 返回后立即释放。
+     */
+    private fun recordDiagnostics(
+        diag: DiagnosticRecorder, access: FrameAccess, frame: SubstitutionDetector.Observation, now: Long,
+    ) {
+        val events = frame.result.events
+        diag.record(
             atMs = now, clock = "elapsedRealtime", channel = captureChannel,
             geoW = access.width, geoH = access.height,
-            scene = scene.name, battle = battle,
-            selfCount = selfCount, enemyCount = enemyCount,
-            selfCells = cellStates[TimerSide.SELF],
-            enemyCells = cellStates[TimerSide.ENEMY],
+            scene = frame.scene.name, battle = frame.scene != SceneVerdict.NOT_BATTLE,
+            selfCount = frame.result.counts[TimerSide.SELF],
+            enemyCount = frame.result.counts[TimerSide.ENEMY],
+            selfCells = frame.selfCells?.map(::cellCode),
+            enemyCells = frame.enemyCells?.map(::cellCode),
             events = events.map { it.toString() },
         )
-        // 诊断节流：每 ~2s 记一次观测计数（只记数字，不记画面）
-        if (now - lastObservedLogAt > 2000) {
-            lastObservedLogAt = now
-            AgentLog.d(TAG) { "observe self=$selfCount enemy=$enemyCount scene=$scene" }
-        }
-        for (e in events) {
-            AgentLog.i(TAG) { "event $e" }
-            when (e) {
-                is TimerEvent.AmbiguousDrop -> _uiState.update {
-                    it.copy(detail = if (e.reason == "collapse") "豆行整排消失（疑似转场），未计时"
-                                     else "疑似豆数变化（触发时刻不可知），未自动计时")
-                }
-                is TimerEvent.MultiDrop -> _uiState.update { it.copy(detail = "一次掉多豆/连续扣豆，未计时") }
-                is TimerEvent.GainFlickerIgnored -> _uiState.update { it.copy(detail = "涨豆后瞬间掉豆（疑似奥义清豆），未计时") }
-                is TimerEvent.CooldownDrop -> _uiState.update { it.copy(detail = "冷却期内出现其他扣豆（已记备选结束点）") }
-                is TimerEvent.TimerRetracted -> _uiState.update { it.copy(detail = "计时被新证据推翻（${e.reason}），已恢复上一计时") }
-                else -> Unit
+        // 基线类事件在大厅等非对局画面会反复出现，存图会把对局证据挤出限额
+        val evidence = events.firstOrNull { it !is TimerEvent.BaselineReset && it !is TimerEvent.CountConfirmed } ?: return
+        diag.dumpCrops("ev", now, frame.cellRects.flatMap { (side, row) ->
+            row.mapIndexedNotNull { i, c ->
+                access.crop(c[0], c[1], c[2], c[3])?.let { "${side.name.lowercase()}$i" to it }
             }
-        }
-        if (events.isNotEmpty()) {
-            publishTimers()
-            dumpEventFrame(access, events)
-            // 诊断小块取证：只存豆槽/HUD 区域无损像素，不存整屏
-            diag?.dumpCrops("ev", now, diagCrops(access, cfg))
-        }
+        })
+        annotatedSnapshot(access, frame)?.let { diag.dumpEventFrame(evidence::class.simpleName ?: "event", now, it) }
     }
 
-    /** 每格分类结果（诊断开启时填充）——键为逻辑侧。 */
-    private val cellStates = HashMap<TimerSide, List<String>?>(2)
-
-    /** 诊断取证小块：双方豆槽区域的 1:1 像素副本（必须在本回调线程内同步完成）。 */
-    private fun diagCrops(access: FrameAccess, cfg: TimerConfig): List<Pair<String, Bitmap>> {
-        val out = ArrayList<Pair<String, Bitmap>>(4)
-        for (side in listOf(TimerSide.SELF, TimerSide.ENEMY)) {
-            for ((i, cell) in physicalCells(cfg, side, access.width, access.height).withIndex()) {
-                access.crop(cell[0], cell[1], cell[2], cell[3])
-                    ?.let { out += "${side.name.lowercase()}$i" to it }
-            }
-        }
-        return out
-    }
-
-    private var dumpedFrames = 0
-
-    /** 事件帧取证：候选/确认/撤销时刻的原始画面落盘，"替身没算"纠纷时
-     *  能直接回看分类器当时的输入，而不是靠口述对时间。 */
-    private fun dumpEventFrame(access: FrameAccess, events: List<TimerEvent>) {
-        if (dumpedFrames >= 80) return
-        val cfg = config ?: return
-        // 像素拷贝必须在回调线程内同步完成：projection 帧的 Image 在 onFrame
-        // 返回即 close、无障碍帧的 Bitmap 同步 recycle——协程里再读就是死内存
-        val raw = runCatching { access.snapshot(640) }.onFailure {
-            AgentLog.e(TAG, it) { "event frame snapshot failed" }
-        }.getOrNull() ?: return
-        // createBitmap(IntArray,..) 产不可变位图，Canvas 需要可变副本
-        val bmp = runCatching {
-            if (raw.isMutable) raw else raw.copy(Bitmap.Config.ARGB_8888, true)
-        }.getOrNull()
-        if (bmp == null) {
-            raw.recycle()
-            return
-        }
-        dumpedFrames++
-        // 采样格叠画到取证帧：直接看出格子有没有对准豆
+    /** 采样格叠画到缩略图上：直接看出格子有没有对准豆。 */
+    private fun annotatedSnapshot(access: FrameAccess, frame: SubstitutionDetector.Observation): Bitmap? =
         runCatching {
+            val raw = access.snapshot(640)
+            // createBitmap(IntArray,..) 产不可变位图，Canvas 需要可变副本
+            val bmp = if (raw.isMutable) raw else raw.copy(Bitmap.Config.ARGB_8888, true).also { raw.recycle() }
             val scale = bmp.width.toFloat() / access.width
             val canvas = android.graphics.Canvas(bmp)
             val paint = android.graphics.Paint().apply {
                 style = android.graphics.Paint.Style.STROKE
                 strokeWidth = 2f
             }
-            for (side in listOf(TimerSide.SELF, TimerSide.ENEMY)) {
+            for ((side, row) in frame.cellRects) {
                 paint.color = if (side == TimerSide.SELF) 0xFF81C784.toInt() else 0xFFFF7043.toInt()
-                for (c in physicalCells(cfg, side, access.width, access.height)) {
-                    canvas.drawRect(c[0] * scale, c[1] * scale, c[2] * scale, c[3] * scale, paint)
-                }
+                for (c in row) canvas.drawRect(c[0] * scale, c[1] * scale, c[2] * scale, c[3] * scale, paint)
             }
-        }.onFailure { AgentLog.e(TAG, it) { "event frame overlay draw failed" } }
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                val dir = File(filesDir, "subtimer_frames").apply { mkdirs() }
-                val kind = events.first()::class.simpleName ?: "event"
-                val f = File(dir, "ev_${System.currentTimeMillis()}_$kind.jpg")
-                f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-                bmp.recycle()
-                AgentLog.i(TAG) { "event frame saved ${f.name} (${events.joinToString { it::class.simpleName!! }})" }
-            }.onFailure {
-                bmp.recycle()
-                AgentLog.e(TAG, it) { "event frame write failed" }
+            bmp
+        }.onFailure { AgentLog.e(TAG, it) { "event frame snapshot failed" } }.getOrNull()
+
+    /** 与 DiagJson 回放约定的单格编码：L=亮 E=灭 U=未知。 */
+    private fun cellCode(state: DotState): String = when (state) {
+        DotState.LIT -> "L"; DotState.EMPTY -> "E"; DotState.UNKNOWN -> "U"
+    }
+
+    /** 自家悬浮窗在投影帧里的矩形；无障碍通道只截游戏窗口，不会截进来。 */
+    private fun overlayInFrame(frameW: Int, frameH: Int): IntArray? =
+        if (captureChannel != CHANNEL_PROJECTION) null else overlay?.bounds?.inFrame(frameW, frameH)
+
+    private fun requestRender() { renderRequests.trySend(Unit) }
+
+    /**
+     * 悬浮窗刷新循环：唯一的写入方，刷新频率与检测频率解耦。有计时在跑按 100ms 走字，
+     * 空闲降到 500ms；引擎产出事件或读数变化时由 [requestRender] 立即唤醒，不受节拍影响。
+     */
+    private fun startRenderLoop(session: CoroutineScope) {
+        session.launch {
+            while (true) {
+                val nextMs = renderOverlay()
+                withTimeoutOrNull(nextMs) { renderRequests.receive() }
             }
         }
     }
 
-    /** 槽位与身份解耦：实战我方可能分到右侧——swapSides 时我方读右槽。 */
-    private fun physicalCells(cfg: TimerConfig, logical: TimerSide, w: Int, h: Int): List<IntArray> {
-        val onLeft = (logical == TimerSide.SELF) != cfg.swapSides
-        return cfg.layout.dotCells(
-            if (onLeft) TimerSide.SELF else TimerSide.ENEMY, w, h,
-        )
-    }
-
-    /** 投影通道把自家悬浮窗映射成帧坐标 mask；无障碍通道/不可见 → 恒 false。 */
-    private fun overlayMask(access: FrameAccess): (IntArray) -> Boolean {
-        val ov = overlay ?: return { false }
-        val r = ov.screenRect ?: return { false }
-        if (captureChannel != "projection") return { false }
-        val ds = ov.displaySize
-        if (ds[0] == 0 || ds[1] == 0) return { false }
-        val screenLand = ds[0] > ds[1]; val frameLand = access.width > access.height
-        if (screenLand != frameLand) return { false }                     // 方向不一致不臆测映射
-        val sx = access.width.toFloat() / ds[0]; val sy = access.height.toFloat() / ds[1]
-        val fr = intArrayOf(
-            (r.left * sx).toInt(), (r.top * sy).toInt(),
-            (r.right * sx).toInt(), (r.bottom * sy).toInt(),
-        )
-        return { c -> c[0] < fr[2] && c[2] > fr[0] && c[1] < fr[3] && c[3] > fr[1] }
-    }
-
-    private var classifier: DotClassifier? = null
-    private var classifierConfig = 0
-
-    private fun classifierOf(cfg: TimerConfig): DotClassifier {
-        val key = cfg.tuning.hashCode()
-        if (classifier == null || classifierConfig != key) {
-            classifier = DotClassifier(cfg.tuning)
-            classifierConfig = key
-        }
-        return classifier!!
-    }
-
-    private fun publishTimers() {
-        val eng = engine ?: return
+    /** 刷新一次悬浮窗，返回距下次例行刷新的间隔。 */
+    private fun renderOverlay(): Long {
+        val overlay = overlay?.takeIf { it.shown } ?: return RENDER_HIDDEN_MS
+        val detector = detector ?: return RENDER_HIDDEN_MS
         val now = SystemClock.elapsedRealtime()
-        val (selfTimer, enemyTimer) = synchronized(engineLock) { eng.timers(now) }
-        // 悬浮窗是否正压着某一侧豆排：投影帧会截进自家悬浮窗，污染被压格的读数
-        val overlap = config?.layout?.let { l ->
-            val mask = overlayMask(lastAccess ?: return@let false)
-            l.dotCells(TimerSide.SELF, lastFrameW, lastFrameH).any(mask) ||
-                l.dotCells(TimerSide.ENEMY, lastFrameW, lastFrameH).any(mask)
-        } ?: false
-        _uiState.update {
-            it.copy(
-                selfTimer = selfTimer, enemyTimer = enemyTimer,
-                captureAlive = now - lastFrameAt < 1500,
-                overlayOverlap = overlap,
-            )
-        }
-        val showSelf = config?.showSelfTimer ?: true
-        val st = _uiState.value
-        // 悬浮窗 View 只能在主线程操作
-        scope.launch {
-            overlay?.updateTimers(
-                selfTimer, enemyTimer, showSelf,
-                paused = synchronized(engineLock) { eng.paused },
-                monitoring = st.state == TimerServiceState.MONITORING,
-                selfDots = st.selfDots, enemyDots = st.enemyDots,
-                captureAlive = st.captureAlive, hudOk = st.hudValid,
-                overlayOverlap = overlap,
-            )
-        }
+        val state = SubstitutionTimerCoordinator.state.value
+        val ui = _uiState.value
+        val (selfTimer, enemyTimer) = detector.timers(now)
+        val (frameW, frameH) = detector.frameSize()
+        val silentMs = now - lastFrameAt
+        if (silentMs > FRAME_SILENT_MS && captureChannel == CHANNEL_PROJECTION) overlay.nudge()
+        overlay.updateTimers(
+            selfTimer, enemyTimer, now, config?.showSelfTimer ?: true,
+            paused = state == TimerServiceState.PAUSED,
+            monitoring = state == TimerServiceState.MONITORING,
+            selfDots = ui.selfDots, enemyDots = ui.enemyDots,
+            captureAlive = silentMs < 1500, hudOk = ui.hudValid,
+            // 悬浮窗正压着豆排：投影帧会截进自家悬浮窗，被压格的读数不可用
+            overlayOverlap = overlayInFrame(frameW, frameH)?.let(detector::coversBeads) == true,
+        )
+        val counting = listOf(selfTimer, enemyTimer).any { it.remaining(now) > 0 || it.altRemaining(now) > 0 }
+        return if (counting) RENDER_COUNTING_MS else RENDER_IDLE_MS
     }
 
-    /** 帧流看门狗：MONITORING+游戏前台却持续无帧 = VirtualDisplay 被夺走
-     *  （系统录屏抢投影，MIUI 单投影互斥）或采集线程死亡。
-     *  先原地重建 VD 两次；仍饿则切无障碍截屏通道（与投影完全独立、与录屏共存）。 */
-    private fun startCaptureWatchdog() {
-        scope.launch {
+    /** 帧流看门狗：监视中却持续无帧 = VirtualDisplay 被夺走（系统录屏抢投影，MIUI 单投影互斥）
+     *  或采集线程死亡。先原地重建；仍饿则切无障碍截屏通道（与投影完全独立、与录屏共存）。 */
+    private fun startCaptureWatchdog(session: CoroutineScope) {
+        session.launch {
             while (true) {
                 delay(1000)
-                val state = _uiState.value
-                if (!started || state.state != TimerServiceState.MONITORING ||
-                    !state.gameInForeground) continue
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastFrameAt < 3000) continue
-                val a11y = a11ySource
-                if (a11y != null) {
-                    // 无障碍通道已激活却饿：服务断连→丢会话，否则重建帧源
-                    if (AgentAccessibilityService.connected == null) {
-                        AgentLog.e(TAG) { "a11y capture starved and service disconnected" }
-                        onSessionLost("无障碍服务被系统关闭")
-                        break
-                    }
-                    AgentLog.w(TAG) { "a11y capture starved ${now - lastFrameAt}ms, restarting source" }
-                    lastFrameAt = now
-                    a11y.stop()
-                    a11ySource = null
-                    startA11yCapture()
+                if (SubstitutionTimerCoordinator.state.value != TimerServiceState.MONITORING || !watchingGame()) {
+                    starvation.disarm()
                     continue
                 }
-                val c = capture ?: continue
-                if (now - captureRestartWindowStart > 60_000) {
-                    captureRestartWindowStart = now; captureRestarts = 0
-                }
-                captureRestarts++
-                val hasA11y = Build.VERSION.SDK_INT >= 34 &&
-                    AgentAccessibilityService.connected != null
+                val now = SystemClock.elapsedRealtime()
+                val verdict = starvation.check(now, lastFrameAt)
+                if (verdict == CaptureStarvation.Verdict.ALIVE) continue
+                AgentLog.w(TAG) { "$captureChannel starved ${now - lastFrameAt}ms -> $verdict captureDead=$captureDead" }
+                val a11y = a11ySource
                 when {
-                    // 重建两次仍被抢 → 有备用通道直接切，不再跟录屏互抢
-                    captureRestarts > 2 && hasA11y -> {
-                        AgentLog.w(TAG) { "VD restart failed twice, switching to accessibility capture" }
-                        switchToA11yCapture()
+                    a11y != null -> {
+                        // 无障碍通道已激活却饿：服务断连→丢会话，否则重建帧源
+                        if (AgentAccessibilityService.connected == null) {
+                            onSessionLost("无障碍服务被系统关闭")
+                        } else {
+                            a11y.stop()
+                            startA11yCapture()
+                        }
                     }
-                    captureRestarts > 3 -> {
-                        AgentLog.e(TAG) { "capture starved: restarts failed, session lost" }
-                        onSessionLost("画面捕获被系统中断且无法恢复")
-                        break
-                    }
-                    else -> {
-                        AgentLog.w(TAG) { "capture starved ${now - lastFrameAt}ms, restarting VD (#$captureRestarts)" }
-                        lastFrameAt = now
-                        c.restart()
-                    }
+                    captureDead || verdict == CaptureStarvation.Verdict.DEAD ->
+                        onCaptureLost("画面捕获被系统中断且无法恢复")
+                    else -> capture?.restart()
                 }
             }
         }
     }
 
-    /** 放弃投影通道，切换到无障碍截屏（系统录屏共存模式）。 */
+    private fun canUseA11yCapture(): Boolean =
+        Build.VERSION.SDK_INT >= 34 && AgentAccessibilityService.connected != null
+
+    /** 放弃投影通道，切换到无障碍截屏（系统录屏共存模式）。调用前须确认 [canUseA11yCapture]。 */
     private fun switchToA11yCapture() {
-        suppressCaptureClose = true
         captureDead = false
-        // 先摘掉 onStop 监听——stop() 会触发它，不能误当会话丢失
-        projectionCallback?.let { cb ->
-            runCatching { projection?.unregisterCallback(cb) }
-        }
-        capture?.stop(); capture = null
-        projection = null // 令牌让位——不再持有死投影
+        releaseProjection()
         startA11yCapture()
         pushState(detail = "已切换无障碍捕获（可与录屏共存）")
     }
@@ -671,54 +507,53 @@ class SubstitutionTimerService : Service() {
     private fun startA11yCapture() {
         val svc = AgentAccessibilityService.connected ?: return
         val cfg = config ?: return
-        val metrics = resources.displayMetrics
-        lastFrameAt = SystemClock.elapsedRealtime()
-        captureChannel = "a11y"
+        captureChannel = CHANNEL_A11Y
+        starvation = CaptureStarvation(rebindOnly = true)
         a11ySource = AccessibilityFrameSource(
             svc, android.view.Display.DEFAULT_DISPLAY, cfg.gamePackage,
-            metrics.widthPixels, metrics.heightPixels,
+            wanted = { _uiState.value.gameInForeground },
             onFrame = ::onFrame,
-            onClosed = { reason -> onSessionLost(reason) },
         ).also { it.start() }
         AgentLog.i(TAG) { "a11y capture started pkg=${cfg.gamePackage}" }
     }
 
-    /** 每 ~300ms 刷新倒计时显示（刷新频率与检测频率解耦）。 */
-    private fun startTicker() {
-        ticker = scope.launch {
-            while (true) {
-                delay(100)
-                publishTimers()
-            }
-        }
-    }
-
-    /** 前台包名轮询：只在会话存活期间进行。 */
-    private fun startForegroundWatch() {
-        val usm = getSystemService(UsageStatsManager::class.java) ?: run {
-            pushState(detail = "缺少使用情况访问权限，无法检测游戏前台状态")
-            return
-        }
-        foregroundWatch = scope.launch(Dispatchers.IO) {
+    /** 前台包名轮询：只在会话存活期间进行。判定与状态转移都在主线程，只有查询本身切 IO。 */
+    private fun startForegroundWatch(session: CoroutineScope) {
+        val usm = getSystemService(UsageStatsManager::class.java)
+        session.launch {
             var lastKnown: String? = null
+            var lastQueryAt: Long? = null
             var lastInGame: Boolean? = null
             var nonGamePolls = 0
+            var blind = false
             while (true) {
-                val cfg = config ?: break
-                // 最近窗口无事件时保持上次判定——切换事件只发生在跳转瞬间，
-                // 短窗口查空不等于"离开了游戏"
-                val pkg = currentForegroundPackage(usm) ?: lastKnown
-                if (pkg != null) lastKnown = pkg
+                // 必须在查询之前取：离开游戏到被发现之间还会来帧，那时的画面已经是桌面或本 App
+                val candidate = previewCandidate
+                val queryAt = System.currentTimeMillis()
+                // 增量窗口无事件时保持上次判定——切换事件只发生在跳转瞬间，
+                // 查空不等于"离开了游戏"
+                val pkg = withContext(Dispatchers.IO) {
+                    foregroundPackageSince(usm, usageQueryStart(queryAt, lastQueryAt), queryAt)
+                } ?: lastKnown
+                lastQueryAt = queryAt
+                lastKnown = pkg
+                val cfg = config ?: return@launch
+                if (blind != (pkg == null)) {
+                    // 刚从本 App 出来却一条前台事件都查不到：没有使用情况访问权限，会一直等下去
+                    blind = pkg == null
+                    pushState(
+                        detail = if (blind) "检测不到前台应用，请授予使用情况访问权限" else standbyDetail(cfg),
+                    )
+                }
                 val inGame = cfg.gamePackage.isNotBlank() && pkg == cfg.gamePackage
                 // 自愈：已在游戏内但状态停在 WAITING（如 PAUSED→Resume 后前台包未变化，
                 // 不会再发 GameForeground）→ 每轮轮询补发，转移本身是幂等的
-                if (inGame && _uiState.value.state == TimerServiceState.WAITING_FOR_GAME) {
+                if (inGame && SubstitutionTimerCoordinator.state.value == TimerServiceState.WAITING_FOR_GAME) {
                     SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.GameForeground)
                 }
                 // 后台期捕获死亡的延迟裁决：回游戏时无障碍已连上就切兜底，
                 // 还没连上就继续挂着等下一轮（投影令牌已死，不急着判死）
-                if (inGame && captureDead && Build.VERSION.SDK_INT >= 34 &&
-                    AgentAccessibilityService.connected != null) {
+                if (inGame && captureDead && canUseA11yCapture()) {
                     AgentLog.i(TAG) { "dead capture + game foreground → a11y fallback" }
                     switchToA11yCapture()
                 }
@@ -727,41 +562,49 @@ class SubstitutionTimerService : Service() {
                         nonGamePolls = 0
                         lastInGame = true
                         AgentLog.i(TAG) { "foreground pkg=$pkg inGame=$inGame" }
-                        SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.GameForeground)
-                        // 进游戏：重建基线，首组稳定帧只建基线不计时
-                        synchronized(engineLock) { engine?.resetBaseline("foreground_enter") }
-                        // 校准完成才挂计时悬浮窗，未校准期间不显示"监视中"误导
-                        if (config?.calibrated == true) scope.launch { overlay?.show() }
-                        // 未校准不进 MONITORING——不能伪装成"识别中"；预览帧照产供校准用
-                        if (_uiState.value.state == TimerServiceState.WAITING_FOR_GAME) {
-                            pushState(detail = "")
-                        } else if (_uiState.value.state == TimerServiceState.NEEDS_CALIBRATION) {
-                            pushState(detail = "已进入游戏——回设置页完成校准后开始识别")
-                        }
+                        onGameEntered(cfg)
                     } else if (++nonGamePolls >= 2) {
                         // 连续两次不在前台才算离开：吞掉手势侧栏的瞬时前台抖动
                         lastInGame = false
                         AgentLog.i(TAG) { "foreground pkg=$pkg inGame=$inGame" }
-                        SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.GameLeft)
-                        scope.launch { overlay?.hide() }
-                        synchronized(engineLock) { engine?.resetBaseline("foreground_leave") }
-                        if (_uiState.value.state == TimerServiceState.MONITORING) {
-                            pushState(detail = "已离开游戏")
-                        }
+                        onGameLeft()
                     }
                 } else {
                     nonGamePolls = if (inGame) 0 else nonGamePolls + 1
                 }
                 _uiState.update { it.copy(gameInForeground = inGame) }
+                if (!inGame) previewCandidate = null else if (candidate != null) _preview.value = candidate
                 delay(900)
             }
         }
     }
 
-    private fun currentForegroundPackage(usm: UsageStatsManager): String? {
-        val end = System.currentTimeMillis()
-        // 两分钟窗口取最后一条前台事件：停留在一屏不放前台事件属常态
-        val events = usm.queryEvents(end - 120_000, end)
+    private fun onGameEntered(cfg: TimerConfig) {
+        SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.GameForeground)
+        // 进游戏：重建基线，首组稳定帧只建基线不计时
+        detector?.resetBaseline("foreground_enter")
+        // 校准完成才挂计时悬浮窗，未校准期间不显示"监视中"误导
+        if (cfg.calibrated) overlay?.show()
+        // 未校准不进 MONITORING——不能伪装成"识别中"；预览帧照产供校准用
+        when (SubstitutionTimerCoordinator.state.value) {
+            TimerServiceState.MONITORING -> if (!captureDead) pushState(detail = "")
+            TimerServiceState.NEEDS_CALIBRATION -> pushState(detail = "已进入游戏——回设置页完成校准后开始识别")
+            else -> Unit
+        }
+        requestRender()
+    }
+
+    private fun onGameLeft() {
+        // 首次判定"不在游戏"也会走到这里：没进过游戏就不能用"已离开"盖掉待机/缺权限提示
+        val wasMonitoring = SubstitutionTimerCoordinator.state.value == TimerServiceState.MONITORING
+        SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.GameLeft)
+        overlay?.hide()
+        detector?.resetBaseline("foreground_leave")
+        if (wasMonitoring) pushState(detail = "已离开游戏")
+    }
+
+    private fun foregroundPackageSince(usm: UsageStatsManager, begin: Long, end: Long): String? {
+        val events = usm.queryEvents(begin, end)
         var pkg: String? = null
         val event = UsageEvents.Event()
         while (events.hasNextEvent()) {
@@ -776,64 +619,82 @@ class SubstitutionTimerService : Service() {
     }
 
     private fun pauseSession() {
-        synchronized(engineLock) { engine?.pause() }
-        pushState(detail = "已暂停本次（倒计时仍按截止时间计）")
         SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Pause)
-        updateNotification()
+        // 未校准时状态机不接受 Pause：引擎不能单独停下，否则界面上没有"继续"可点，校准完也不识别
+        if (SubstitutionTimerCoordinator.state.value != TimerServiceState.PAUSED) return
+        detector?.pause()
+        pushState(detail = "已暂停本次（倒计时仍按截止时间计）")
     }
 
     private fun resumeSession() {
-        synchronized(engineLock) { engine?.resume() }
+        detector?.resume()
+        leavePausedState()
         pushState(detail = "")
+    }
+
+    /** Resume 只会回到 WAITING_FOR_GAME——人还在游戏里时立刻补发 GameForeground。 */
+    private fun leavePausedState() {
         SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Resume)
-        // Resume 只会回到 WAITING_FOR_GAME——人还在游戏里时立刻补发 GameForeground
         if (_uiState.value.gameInForeground) {
             SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.GameForeground)
         }
-        updateNotification()
     }
 
-    /** 用户停止/系统撤销/共享抢占：释放资源并进入可解释状态。 */
-    private fun stopSession(userInitiated: Boolean) {
-        suppressCaptureClose = true
-        started = false
-        ticker?.cancel(); foregroundWatch?.cancel()
-        a11ySource?.stop(); a11ySource = null
-        capture?.stop(); capture = null
-        overlay?.destroy(); overlay = null
-        diag?.close(); diag = null
-        projection = null
-        pushState(detail = "")
-        if (userInitiated) SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Stop)
-        else SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.SessionLost)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+    private fun stopSession() {
+        getSystemService(NotificationManager::class.java)?.cancel(NOTICE_ID)
+        endSession { SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.Stop) }
     }
 
     private fun onSessionLost(reason: String) {
         AgentLog.e(TAG) {
-            "session lost: $reason (started=$started inGame=${_uiState.value.gameInForeground} " +
-                "a11y=${AgentAccessibilityService.connected != null} a11ySrc=${a11ySource != null} " +
-                "cap=${capture != null})"
+            "session lost: $reason (inGame=${_uiState.value.gameInForeground} channel=$captureChannel " +
+                "a11y=${AgentAccessibilityService.connected != null})"
         }
-        scope.launch {
-            suppressCaptureClose = true
-            started = false
-            ticker?.cancel(); foregroundWatch?.cancel()
-            a11ySource?.stop(); a11ySource = null
-            capture?.stop(); capture = null
-            overlay?.destroy(); overlay = null
-            diag?.close(); diag = null
-            pushState(detail = "$reason，返回 App 重新授权")
+        endSession("$reason，返回 App 重新授权", notice = true) {
             SubstitutionTimerCoordinator.onLaunchEvent(LaunchEvent.SessionLost)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
         }
     }
 
-    /** 只推说明文本；状态由 SubstitutionTimerCoordinator 状态机镜像接管。 */
-    private fun pushState(detail: String? = null) {
-        _uiState.update { it.copy(detail = detail ?: it.detail) }
+    /**
+     * 会话收尾的唯一出口：释放资源、落状态、退出服务。
+     * @param notice 非用户主动结束：悬浮窗与常驻通知都会消失，另发一条通知说明原因，
+     *   否则人在游戏里只看到计时没了
+     */
+    private fun endSession(detail: String = "", notice: Boolean = false, transition: () -> Unit) {
+        releaseSession()
+        _uiState.value = UiState(detail = detail)
+        transition()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (notice) {
+            getSystemService(NotificationManager::class.java)?.notify(NOTICE_ID, buildNotice(detail))
+        }
+        // 带 startId：收尾期间又到了新的 START 时不能把它一起停掉
+        stopSelf(lastStartId)
+    }
+
+    /** 释放会话持有的一切；幂等。 */
+    private fun releaseSession() {
+        started = false
+        session?.cancel(); session = null
+        a11ySource?.stop(); a11ySource = null
+        releaseProjection()
+        captureDead = false
+        overlay?.destroy(); overlay = null
+        previewCandidate = null
+        detector = null
+        diag = null
+    }
+
+    private fun releaseProjection() {
+        val source = capture; val proj = projection
+        capture = null; projection = null
+        // 投影令牌归采集会话停；采集没建起来（启动途中失败/被停止）时在这里停，否则投屏图标一直挂着
+        if (source != null) source.stop() else proj?.stop()
+    }
+
+    /** 只推说明文本；状态以 SubstitutionTimerCoordinator 状态机为准。 */
+    private fun pushState(detail: String) {
+        _uiState.update { it.copy(detail = detail) }
         updateNotification()
     }
 
@@ -851,8 +712,10 @@ class SubstitutionTimerService : Service() {
 
     private fun updateNotification() {
         if (!started) return
-        val text = when (_uiState.value.state) {
-            TimerServiceState.MONITORING -> "识别中 — 替身冷却会显示在游戏上方"
+        val text = when (SubstitutionTimerCoordinator.state.value) {
+            // 用户停止系统屏幕共享后也会走到无障碍通道，必须说明仍在截图以及如何结束
+            TimerServiceState.MONITORING -> if (captureChannel == CHANNEL_A11Y) "识别中（改用无障碍截图）— 点「停止」结束"
+            else "识别中 — 替身冷却会显示在游戏上方"
             TimerServiceState.WAITING_FOR_GAME -> "等待进入游戏"
             TimerServiceState.PAUSED -> "已暂停"
             TimerServiceState.NEEDS_CALIBRATION -> "需要校准豆槽位置"
@@ -863,13 +726,14 @@ class SubstitutionTimerService : Service() {
     }
 
     private fun buildNotification(text: String): Notification {
+        val paused = SubstitutionTimerCoordinator.state.value == TimerServiceState.PAUSED
         val pauseAction = NotificationCompat.Action.Builder(
             null,
-            if (_uiState.value.state == TimerServiceState.PAUSED) "继续" else "暂停本次",
+            if (paused) "继续" else "暂停本次",
             PendingIntent.getService(
                 this, 1,
                 Intent(this, SubstitutionTimerService::class.java).setAction(
-                    if (_uiState.value.state == TimerServiceState.PAUSED) ACTION_RESUME else ACTION_PAUSE
+                    if (paused) ACTION_RESUME else ACTION_PAUSE
                 ),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             ),
@@ -882,21 +746,29 @@ class SubstitutionTimerService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             ),
         ).build()
-        val contentIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).setAction(ACTION_OPEN_SETTINGS),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_recent_history)
-            .setContentTitle("替身计时器")
-            .setContentText(text)
-            .setContentIntent(contentIntent)
+        return notificationBuilder(text)
             .setOngoing(true)
             .addAction(pauseAction)
             .addAction(stopAction)
             .build()
     }
+
+    /** 会话意外结束的说明通知：可划掉，点按回设置页重新授权。 */
+    private fun buildNotice(text: String): Notification =
+        notificationBuilder(text).setAutoCancel(true).build()
+
+    private fun notificationBuilder(text: String): NotificationCompat.Builder =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_recent_history)
+            .setContentTitle("替身计时器")
+            .setContentText(text)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this, 0,
+                    Intent(this, MainActivity::class.java).setAction(ACTION_OPEN_SETTINGS),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -906,18 +778,14 @@ class SubstitutionTimerService : Service() {
         }
     }
 
-    /** 校准页使用的最新帧预览（只在内存中，不落盘不上传）。旧帧交给 GC，不主动 recycle——Compose 可能仍持有引用。 */
-    private fun publishPreview(frame: Bitmap) {
-        _preview.value = frame
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlay?.onDisplayChanged()
     }
 
     override fun onDestroy() {
-        ticker?.cancel(); foregroundWatch?.cancel()
-        a11ySource?.stop(); a11ySource = null
-        capture?.stop()
-        overlay?.destroy()
-        diag?.close(); diag = null
-        _uiState.value = UiState()
+        releaseSession()
+        scope.cancel()
         super.onDestroy()
     }
 
@@ -936,7 +804,22 @@ class SubstitutionTimerService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "substitution_timer"
         private const val NOTIFICATION_ID = 9401
+        private const val NOTICE_ID = 9402
         private const val TAG = "SubTimer"
+        private const val CHANNEL_PROJECTION = "projection"
+        private const val CHANNEL_A11Y = "a11y"
+
+        /**
+         * 帧流静默超过此值就让悬浮窗重绘一次，逼虚拟屏出帧（见 SubstitutionOverlay.nudge）。
+         * 须小于空闲刷新间隔：静止画面下仍有约 2fps，证据空白不会越过 uncertainGapMs。
+         */
+        private const val FRAME_SILENT_MS = 400L
+        private const val RENDER_COUNTING_MS = 100L
+        private const val RENDER_IDLE_MS = 500L
+        private const val RENDER_HIDDEN_MS = 1000L
+
+        /** 诊断写盘单线程：记录要按序追加，限额清理也不能并发。 */
+        private val diagnosticsIo = Dispatchers.IO.limitedParallelism(1)
 
         private val _uiState = MutableStateFlow(UiState())
         val uiState: StateFlow<UiState> = _uiState
@@ -945,7 +828,7 @@ class SubstitutionTimerService : Service() {
         /** 校准页实时预览：内存帧，不落盘不上传。 */
         val preview: StateFlow<Bitmap?> = _preview
 
-        /** 校准页置位才产预览帧；默认关闭，避免无谓整帧拷贝。 */
+        /** 校准页打开时置位，加快预览帧产出；关闭时仍低频产出最后一帧供稍后校准。 */
         @Volatile var previewEnabled = false
         @Volatile private var lastPreviewAt = 0L
         private const val PREVIEW_WIDTH = 480
