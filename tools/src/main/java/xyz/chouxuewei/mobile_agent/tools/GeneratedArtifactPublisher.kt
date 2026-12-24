@@ -8,6 +8,7 @@ import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import xyz.chouxuewei.mobile_agent.core.Artifact
 import xyz.chouxuewei.mobile_agent.core.ArtifactStore
@@ -67,10 +68,11 @@ internal class GeneratedArtifactPublisher(
                 storagePath = file.absolutePath,
                 createdAt = System.currentTimeMillis(),
             )
-            artifacts.saveArtifact(artifact)
+            // 登记只是一次短写入；中途取消会分不清记录是否已提交，删文件就可能留下打不开的产物。
+            withContext(NonCancellable) { artifacts.saveArtifact(artifact) }
             artifact
         } catch (error: Exception) {
-            withContext(Dispatchers.IO) { file.delete() }
+            file.delete()
             throw error
         }
     }
