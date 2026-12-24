@@ -119,7 +119,7 @@ data class DetectionTuning(
     val reboundRetractMs: Long = 500,
     /** 涨豆后在该窗口内掉豆 → 奥义清豆/涨豆残影，不计时。 */
     val gainFlickerMs: Long = 350,
-    /** 该窗口内连续两次 −1 → 连扣（奥义逐帧扣豆），回滚链内计时。 */
+    /** 距上一次掉豆 ≤ 该窗口的再次掉豆（−1 或多豆）→ 连扣（奥义逐帧扣豆），回滚链内计时。 */
     val cascadeWindowMs: Long = 400,
     /** 证据空白 > 该值 → 锚点取中点且标记 uncertain。 */
     val uncertainGapMs: Long = 700,
@@ -370,24 +370,25 @@ data class TimerConfig(
     val overlayY: Int? = null,
 )
 
-/** 单侧计时状态（UI 消费快照；altEndAtMs/conflict 由引擎在冷却冲突时写入）。 */
+/** 单侧计时状态（UI 消费快照；altEndAtMs 由引擎在冷却冲突时写入）。 */
 data class SideTimer(
     val side: TimerSide,
     val active: Boolean = false,
     val endAtMs: Long = 0,
     /** 由豆数间接推断 → 一律带"疑似"标记。 */
     val suspected: Boolean = true,
-    /** 冷却期内又出现 −1：altEndAtMs 记录了那次掉豆的备选截止。 */
-    var conflict: Boolean = false,
     /** 起算锚点（= eventAtMs，保留后者兼容旧字段名）。 */
     val anchorAtMs: Long = 0,
     val eventAtMs: Long = 0,
     /** 证据空白过大 → 锚点为中点估计，UI 显示 "≈"。 */
     val uncertain: Boolean = false,
-    /** 冷却冲突时的备选截止（第二落点）。 */
-    var altEndAtMs: Long? = null,
-    /** 被本计时替换的前任计时——回滚时恢复（链式记忆，用于连续证伪）。 */
+    /** 冷却期内又出现 −1：按那次掉豆起算的备选截止；null 表示没有冲突。 */
+    val altEndAtMs: Long? = null,
+    /** 被本计时替换的直接前任——回滚时恢复；只留一任，不随对局累积。 */
     val prevTimer: SideTimer? = null,
 ) {
     fun remaining(nowMs: Long) = max(0L, endAtMs - nowMs)
+
+    /** 备选截止的剩余时间；它总是晚于主截止，主计时归零后仍可能有效。 */
+    fun altRemaining(nowMs: Long) = max(0L, (altEndAtMs ?: 0L) - nowMs)
 }

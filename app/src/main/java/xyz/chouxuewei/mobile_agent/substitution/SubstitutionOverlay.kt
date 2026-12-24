@@ -151,7 +151,7 @@ class SubstitutionOverlay(
             !monitoring -> "等待进入游戏"
             !captureAlive -> "画面中断，等待恢复"
             !hudOk -> "识别不稳定/等待战斗画面"
-            enemy.conflict || self.conflict -> "⚠ 候选冲突"
+            enemy.altEndAtMs != null || self.altEndAtMs != null -> "⚠ 候选冲突"
             else -> "监视中 · 豆${dots(selfDots)}|${dots(enemyDots)}"
         }
         pauseBtn?.apply {
