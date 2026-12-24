@@ -179,7 +179,7 @@ class TriggerEngine(private val now: () -> Long = { System.currentTimeMillis() }
         if (spec.consecutiveFailures >= TriggerSpec.MAX_FAILURES_BEFORE_DISABLE) {
             return localizedText("连续失败已达上限，触发器已熔断", "Disabled after consecutive failures")
         }
-        val reference = maxOf(lastFiredAt[spec.id] ?: 0L, spec.lastRunAt ?: 0L)
+        val reference = lastRunBefore(spec, now())
         if (spec.cooldownMinutes > 0 && reference > 0 &&
             now() - reference < spec.cooldownMinutes * 60_000L) {
             return localizedText("冷却中", "Cooling down")
@@ -189,6 +189,10 @@ class TriggerEngine(private val now: () -> Long = { System.currentTimeMillis() }
         }
         return null
     }
+
+    /** 系统时间调快后又调回时，记录会落在未来；照用会让触发器一直“冷却”到那个时刻。 */
+    private fun lastRunBefore(spec: TriggerSpec, at: Long): Long =
+        listOfNotNull(lastFiredAt[spec.id], spec.lastRunAt).filter { it <= at }.maxOrNull() ?: 0L
 
     fun matchesNotification(spec: TriggerSpec, event: TriggerNotificationEvent, ownPackage: String): Boolean {
         if (spec.kind != TriggerKind.NOTIFICATION) return false
@@ -227,7 +231,7 @@ class TriggerEngine(private val now: () -> Long = { System.currentTimeMillis() }
         return when (spec.kind) {
             TriggerKind.NOTIFICATION -> null
             TriggerKind.INTERVAL -> {
-                val base = maxOf(spec.lastRunAt ?: 0L, lastFiredAt[spec.id] ?: 0L)
+                val base = lastRunBefore(spec, fromMs)
                 val next = if (base <= 0L) fromMs else base + spec.intervalMinutes * 60_000L
                 next.coerceAtLeast(fromMs)
             }

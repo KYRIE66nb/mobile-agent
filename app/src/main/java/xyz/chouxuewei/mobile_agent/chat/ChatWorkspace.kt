@@ -155,7 +155,8 @@ class ChatWorkspace(private val app: PrototypeApplication) {
         app.conversations.deleteConversation(id)
         drafts.update { it - id }
         if (deletingCurrent) {
-            val replacement = app.conversations.observeConversations().first().firstOrNull()
+            val replacement = app.conversations.observeConversations().first()
+                .firstOrNull { !it.isTriggerConversation() }
                 ?: app.conversations.createConversation()
             activate(replacement)
         }
