@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -51,8 +53,9 @@ class TriggerManager(
     private val mutableSpecs = MutableStateFlow<List<TriggerSpec>>(emptyList())
     override val specs: StateFlow<List<TriggerSpec>> = mutableSpecs
     private val writeGate = Mutex()
-    /** run_now 的调用方等待执行结束；同一触发器不会并发跑两次（原子集合，check-then-add 无竞态）。 */
-    private val running = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val mutableRunning = MutableStateFlow<Set<String>>(emptySet())
+    /** 正在执行的触发器 id：同一触发器不会并发跑两次；保活作业据此判断何时结束。 */
+    val running: StateFlow<Set<String>> = mutableRunning
 
     fun start() {
         scope.launch(Dispatchers.IO) {
@@ -143,7 +146,7 @@ class TriggerManager(
         fire(spec.copy(conversationId = convId), localizedText("手动执行", "manual"), skipCooldown = true)
         // execute 在协程里异步 send；先等会话进入 active，再等它退出，才不会读到执行前的空状态。
         val started = withTimeoutOrNull(10_000) { runtime().active.first { convId in it } }
-        if (started == null && spec.id !in running) {
+        if (started == null && spec.id !in running.value) {
             return localizedText("任务未能开始执行", "The task did not start")
         }
         val finished = withTimeoutOrNull(RUN_WATCH_TIMEOUT_MS) {
@@ -175,12 +178,14 @@ class TriggerManager(
     }
 
     private fun fire(spec: TriggerSpec, cause: String, event: TriggerNotificationEvent? = null, skipCooldown: Boolean = false) {
-        if (!running.add(spec.id)) return
+        // 取旧值与写入是同一个原子操作，两处同时触发时只有一处能占到。
+        if (spec.id in mutableRunning.getAndUpdate { it + spec.id }) return
         if (!skipCooldown && engine.canFire(spec) != null) {
-            running.remove(spec.id)
+            mutableRunning.update { it - spec.id }
             return
         }
         engine.onFired(spec)
+        TriggerKeepAliveJob.request(appContext)
         // 必须在返回前持有：广播一结束系统就可能休眠，等协程启动后再申请会让任务停在半路。
         val wakeLock = runCatching {
             appContext.getSystemService(android.os.PowerManager::class.java)
@@ -196,7 +201,7 @@ class TriggerManager(
                 // 无人值守的后台任务；磁盘写满等落盘失败不能带崩整个应用。
                 AgentLog.e("Triggers", error) { "trigger_execute_failed id=${spec.id}" }
             } finally {
-                running.remove(spec.id)
+                mutableRunning.update { it - spec.id }
                 wakeLock?.let { if (it.isHeld) it.release() }
             }
         }
