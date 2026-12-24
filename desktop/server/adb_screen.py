@@ -12,7 +12,6 @@ import json
 import socket
 import threading
 import time
-from urllib.parse import urlencode
 
 from adb_client import BridgeError, LOCAL_PORT
 
@@ -144,10 +143,6 @@ class ScreenHub:
                     self._restart_after_status_error = False
         return effective
 
-    def url(self, query_token=True):
-        query = f"?{urlencode({'token': self.token})}" if query_token and self.token else ""
-        return f"http://{self.host}:{self.port}/screen{query}"
-
     def latest(self):
         with self._lock:
             return self._latest
@@ -229,8 +224,8 @@ class ScreenHub:
         sock = socket.create_connection((self.host, self.port), timeout=5)
         try:
             sock.settimeout(STREAM_READ_TIMEOUT)
-            path = f"/screen?{urlencode({'token': self.token})}" if self.token else "/screen"
-            request = (f"GET {path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
+            authorization = f"Authorization: Bearer {self.token}\r\n" if self.token else ""
+            request = (f"GET /screen HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n{authorization}"
                        f"Accept: multipart/x-mixed-replace\r\nConnection: close\r\n\r\n")
             sock.sendall(request.encode())
             with self._lifecycle_lock:
