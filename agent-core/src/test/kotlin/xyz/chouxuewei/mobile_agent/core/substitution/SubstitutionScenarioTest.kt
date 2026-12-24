@@ -249,8 +249,8 @@ class SubstitutionScenarioTest {
         val eng = engine()
         baseline4(eng)
         substitute(eng, TimerSide.SELF, 200)                        // A：4→3@200
-        feed(eng, 500, c(1), null)
-        val es = ev(feed(eng, 640, c(1), null))                     // 3→1 多豆（非连扣步进）
+        feed(eng, 700, c(1), null)
+        val es = ev(feed(eng, 840, c(1), null))                     // 3→1 多豆，距 A 已 500>400 → 非同一条扣豆链
         assertTrue(es.any { it is TimerEvent.MultiDrop })
         assertTrue(es.none { it is TimerEvent.TimerRetracted })
         assertEquals(15_200L, timerOf(eng, TimerSide.SELF)!!.endAtMs)
@@ -300,6 +300,74 @@ class SubstitutionScenarioTest {
         assertNull(timerOf(eng, TimerSide.SELF))
     }
 
+    // ---------- D2. 奥义逐帧扣豆：整条扣豆链都不是替身（6） ----------
+
+    @Test fun `multi bean step right after a single drop retracts that timer`() {
+        val eng = engine()
+        baseline4(eng)
+        feed(eng, 900, c(4), null)
+        substitute(eng, TimerSide.SELF, 1000)
+        feed(eng, 1300, c(1), null)                                  // 采样漏掉 3→2，只看到 3→1
+        val es = ev(feed(eng, 1440, c(1), null))
+        assertEquals("cascade", es.filterIsInstance<TimerEvent.TimerRetracted>().single().reason)
+        assertTrue(es.any { it is TimerEvent.MultiDrop })
+        assertNull(timerOf(eng, TimerSide.SELF))
+    }
+
+    @Test fun `single drop right after a multi bean step belongs to the same drain`() {
+        val eng = engine()
+        baseline4(eng)
+        feed(eng, 900, c(4), null)
+        feed(eng, 1000, c(2), null); feed(eng, 1140, c(2), null)
+        feed(eng, 1280, c(1), null)
+        val es = ev(feed(eng, 1420, c(1), null))
+        assertTrue(es.none { it is TimerEvent.SubstitutionStarted })
+        assertNull(timerOf(eng, TimerSide.SELF))
+    }
+
+    @Test fun `three bean drain leaves no timer at any sampling phase`() {
+        for (stepMs in listOf(66L, 100L, 150L, 200L, 300L)) for (phase in 0L until 66L step 6) {
+            val eng = engine()
+            for (t in phase until 5_000L step 66L) {
+                val drained = if (t < 2_000) 0 else ((t - 2_000) / stepMs + 1).toInt().coerceAtMost(3)
+                feed(eng, t, c(4 - drained), e(4))
+            }
+            assertNull("step=$stepMs phase=$phase", timerOf(eng, TimerSide.SELF))
+        }
+    }
+
+    @Test fun `drain following a fresh gain never starts a timer`() {
+        val eng = engine()
+        feed(eng, 0, c(3), null); feed(eng, 140, c(3), null)
+        // 涨满即放奥义：4→3 落在涨豆残影窗内，后续两步仍须认作同一条扣豆链
+        listOf(1000L to 4, 1066L to 4, 1132L to 3, 1198L to 3, 1264L to 2, 1330L to 2, 1396L to 1, 1462L to 1)
+            .forEach { (t, n) -> feed(eng, t, c(n), null) }
+        assertNull(timerOf(eng, TimerSide.SELF))
+    }
+
+    @Test fun `drain still running when the hud returns from a long blackout never starts a timer`() {
+        val eng = engine()
+        baseline4(eng)
+        feed(eng, 4000, c(2), null); feed(eng, 4066, c(2), null)     // 空白 3.8s：4→2 歧义
+        feed(eng, 4132, c(1), null)
+        val es = ev(feed(eng, 4198, c(1), null))
+        assertTrue(es.none { it is TimerEvent.SubstitutionStarted })
+        assertNull(timerOf(eng, TimerSide.SELF))
+    }
+
+    @Test fun `cascade inside cooldown withdraws the alternative end`() {
+        val eng = engine()
+        baseline4(eng)
+        substitute(eng, TimerSide.SELF, 200)                         // T0
+        feed(eng, 5000, c(3), null)
+        feed(eng, 5100, c(2), null); feed(eng, 5200, c(2), null)     // 冷却内首步：先记备选
+        assertEquals(20_100L, timerOf(eng, TimerSide.SELF)!!.altEndAtMs)
+        feed(eng, 5300, c(1), null); feed(eng, 5400, c(1), null)     // 连扣坐实：备选作废，T0 不动
+        val t = timerOf(eng, TimerSide.SELF)!!
+        assertEquals(15_200L, t.endAtMs)
+        assertNull(t.altEndAtMs)
+    }
+
     // ---------- E. 冷却先验（5） ----------
 
     @Test fun `drop inside cooldown records alternative end but keeps timer`() {
@@ -311,7 +379,6 @@ class SubstitutionScenarioTest {
         assertTrue(es.any { it is TimerEvent.CooldownDrop })
         assertEquals(15_200L, timerOf(eng, TimerSide.SELF)!!.endAtMs)
         assertEquals(16_000L, timerOf(eng, TimerSide.SELF)!!.altEndAtMs)
-        assertTrue(timerOf(eng, TimerSide.SELF)!!.conflict)
     }
 
     @Test fun `cooldown drop does not start a second timer`() {
@@ -334,11 +401,46 @@ class SubstitutionScenarioTest {
         val eng = engine()                                           // cd 15000、grace 1000
         baseline4(eng)
         substitute(eng, TimerSide.SELF, 200)                         // A：end 15200
-        feed(eng, 14_000, c(3), null)                                // 刷新旧计数目击
-        feed(eng, 14_060, c(2), null)                                // 首见 14060，gap=60
-        val es = ev(feed(eng, 14_200, c(2), null))                   // now=14200，A.remaining=1000=grace → 起算
+        feed(eng, 14_100, c(3), null)                                // 刷新旧计数目击
+        feed(eng, 14_200, c(2), null)                                // 首见 14200，A.remaining=1000=grace → 起算
+        val es = ev(feed(eng, 14_340, c(2), null))
         assertTrue(es.any { it is TimerEvent.SubstitutionStarted })
-        assertEquals(29_060L, timerOf(eng, TimerSide.SELF)!!.endAtMs)
+        assertEquals(29_200L, timerOf(eng, TimerSide.SELF)!!.endAtMs)
+    }
+
+    @Test fun `cooldown prior is judged at the drop rather than at a late confirmation`() {
+        val eng = engine()
+        baseline4(eng)
+        substitute(eng, TimerSide.SELF, 200)                         // A：end 15200
+        feed(eng, 10_900, c(3), null)
+        feed(eng, 11_000, c(2), null)                                // 首见时 A 还剩 4.2s
+        val es = ev(feed(eng, 14_500, c(2), null))                   // 遮挡后才确认，A 只剩 0.7s
+        assertTrue(es.any { it is TimerEvent.CooldownDrop })
+        assertEquals(15_200L, timerOf(eng, TimerSide.SELF)!!.endAtMs)
+    }
+
+    @Test fun `published snapshot is not mutated by a later conflict`() {
+        val eng = engine()
+        baseline4(eng)
+        substitute(eng, TimerSide.SELF, 200)
+        val published = timerOf(eng, TimerSide.SELF)!!               // UI 线程持有的快照
+        feed(eng, 1000, c(2), null); feed(eng, 1140, c(2), null)
+        assertNotNull(timerOf(eng, TimerSide.SELF)!!.altEndAtMs)
+        assertNull(published.altEndAtMs)
+    }
+
+    @Test fun `timer history stays bounded over a long session`() {
+        val eng = engine(cooldownMs = 2000)
+        baseline4(eng)
+        repeat(50) { i ->
+            val t = 1_000L + i * 4_000L
+            feed(eng, t, c(4), null); feed(eng, t + 100, c(4), null)
+            feed(eng, t + 1_000, c(4), null)
+            substitute(eng, TimerSide.SELF, t + 1_100)
+        }
+        val timer = timerOf(eng, TimerSide.SELF)!!
+        assertNotNull(timer.prevTimer)                               // 回滚只需要直接前任
+        assertNull(timer.prevTimer!!.prevTimer)
     }
 
     @Test fun `repeated real substitutions each start their own timer`() {
@@ -403,6 +505,17 @@ class SubstitutionScenarioTest {
         assertNull(timerOf(eng, TimerSide.SELF))                     // match_end 清计时
     }
 
+    @Test fun `pause splits the sustained non battle clock`() {
+        val eng = engine()
+        baseline4(eng)
+        substitute(eng, TimerSide.SELF, 200)
+        feed(eng, 1000, null, null, battle = false)                  // 短暂非战斗后用户暂停
+        eng.pause(); eng.resume()
+        val es = ev(feed(eng, 10_000, null, null, battle = false))   // 暂停期没有观察，不算"持续"
+        assertTrue(es.isEmpty())
+        assertEquals(15_200L, timerOf(eng, TimerSide.SELF)!!.endAtMs)
+    }
+
     @Test fun `timers keep counting during unreadable silence`() {
         val eng = engine()
         baseline4(eng)
@@ -444,6 +557,18 @@ class SubstitutionScenarioTest {
         feed(eng, 1140, c(0), null)                                   // 我方确认：起算 + 记 lastZeroDrop=1000
         val es = ev(feed(eng, 1240, null, e(0)))                      // 敌方确认：|1100−1000|≤300 → collapse
         assertTrue(es.any { it is TimerEvent.TimerRetracted })        // 我方归零计时被回滚
+        assertTrue(es.any { it is TimerEvent.AmbiguousDrop })
+        assertNull(timerOf(eng, TimerSide.SELF)); assertNull(timerOf(eng, TimerSide.ENEMY))
+    }
+
+    /** 整排消失时一侧可能先读到 2→1 再到 0；链首那次起算不能因为对侧先归零而留下。 */
+    @Test fun `collapse also withdraws the chain that led to zero`() {
+        val eng = engine()
+        feed(eng, 0, c(2), e(1)); feed(eng, 140, c(2), e(1))
+        feed(eng, 934, c(2), e(1))
+        feed(eng, 1000, c(1), e(1)); feed(eng, 1066, c(1), e(1))      // 我方 2→1@1000 起算
+        feed(eng, 1132, c(1), e(0)); feed(eng, 1198, c(0), e(0))      // 敌方 1→0@1132；我方 1→0@1198
+        val es = ev(feed(eng, 1264, c(0), e(0)))
         assertTrue(es.any { it is TimerEvent.AmbiguousDrop })
         assertNull(timerOf(eng, TimerSide.SELF)); assertNull(timerOf(eng, TimerSide.ENEMY))
     }

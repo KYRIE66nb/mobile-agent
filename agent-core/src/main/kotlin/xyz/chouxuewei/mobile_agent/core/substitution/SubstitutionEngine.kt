@@ -111,20 +111,33 @@ class SubstitutionEngine(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val carried: Map<TimerSide, SideTimer> = emptyMap(),
 ) {
-    /** created=该掉落创建的计时（D4 冷却冲突/MultiDrop 等为 null）——回弹/塌缩只回滚"掉落自己造成的"计时。 */
-    private data class DropMark(val fromCount: Int, val toCount: Int, val anchorMs: Long, val created: SideTimer?)
+    /**
+     * 一次已确认掉落及其留下的可撤销后果：证伪时只撤销"掉落自己造成的"。
+     * 用起算锚点而非引用认领计时——计时快照不可变，写备选截止会换成新实例。
+     */
+    private data class DropMark(
+        val fromCount: Int,
+        val seenAtMs: Long,
+        /** 该掉落起算的计时锚点；未起算为 null。 */
+        val startedAnchorMs: Long? = null,
+        /** 该掉落写入的备选截止；未写为 null。 */
+        val altEndAtMs: Long? = null,
+    )
 
     private inner class SideState(val side: TimerSide) {
         val tracker = BeadRowTracker(config.tuning.cellHoldMs)
         val confirmer = CountConfirmer(config.tuning.confirmFrames)
         var timer: SideTimer? = carried[side]
-        var prevTimer: SideTimer? = timer?.prevTimer
         var lastGainAnchorMs: Long? = null
+        /** 证伪窗口内的掉落（含未计时的）：一条扣豆链里每一步都算，漏记任一步都会让下一步冒充替身。 */
         val recentDrops = ArrayDeque<DropMark>()
-        /** 最近一次"掉到 0"的首次目击时刻（真实观察时刻，非中点锚点）——塌缩检测用。 */
-        var lastZeroDropFirstSeenMs = Long.MIN_VALUE
-        /** 最近一次掉到 0 所创建的计时（未创建为 null）——塌缩只回滚它。 */
-        var lastZeroDropTimer: SideTimer? = null
+        /** 最近一次"掉到 0"——塌缩检测用。 */
+        var lastZeroDrop: DropMark? = null
+
+        fun clearEvidence() {
+            confirmer.reset(); tracker.reset()
+            recentDrops.clear(); lastGainAnchorMs = null; lastZeroDrop = null
+        }
     }
 
     data class FrameResult(
@@ -163,21 +176,17 @@ class SubstitutionEngine(
 
     /** 基线重建：清证据与计数状态；计时存活（match_end 之外的复位都不动计时）。 */
     fun resetBaseline(reason: String) {
-        for (s in listOf(self, enemy)) {
-            s.confirmer.reset(); s.tracker.reset()
-            s.recentDrops.clear(); s.lastGainAnchorMs = null
-            s.lastZeroDropFirstSeenMs = Long.MIN_VALUE; s.lastZeroDropTimer = null
-        }
+        self.clearEvidence(); enemy.clearEvidence()
+        // 复位前后的观察不连续（暂停/切通道/离开游戏）——"持续"时钟不得跨越复位累计
+        unreadableSinceMs = Long.MIN_VALUE; nonBattleSinceMs = Long.MIN_VALUE
         emit(TimerEvent.BaselineReset(null, reason))
     }
 
     /** 手动撤销一侧全部推断状态：计时、基线、证据——纠错后从头建立。 */
     fun cancelTimer(side: TimerSide) {
         val s = select(side)
-        s.timer = null; s.prevTimer = null
-        s.confirmer.reset(); s.tracker.reset()
-        s.recentDrops.clear(); s.lastGainAnchorMs = null
-        s.lastZeroDropFirstSeenMs = Long.MIN_VALUE; s.lastZeroDropTimer = null
+        s.timer = null
+        s.clearEvidence()
     }
 
     /**
@@ -218,8 +227,7 @@ class SubstitutionEngine(
         if (selfCount == null && enemyCount == null) {
             if (unreadableSinceMs == Long.MIN_VALUE) unreadableSinceMs = frameAtMs
             if (frameAtMs - unreadableSinceMs > config.tuning.hudLostResetMs) {
-                unreadableSinceMs = Long.MIN_VALUE        // 每个不可读周期至多触发一次
-                resetBaseline("hud_lost")                  // 计时保留
+                resetBaseline("hud_lost")                  // 计时保留；时钟随之归零，再满一个周期才会重触发
                 events += TimerEvent.BaselineReset(null, "hud_lost")
             }
             return FrameResult(events, counts)
@@ -250,77 +258,76 @@ class SubstitutionEngine(
             events += TimerEvent.GainConfirmed(s.side, t.from, t.to)
             return
         }
-        events += evaluateDrop(s, t, atMs)
+        evaluateDrop(s, t.from, t, events)
     }
 
-    /** 掉豆判定表（§7.2 D0-D5，按顺序短路）。 */
-    private fun evaluateDrop(s: SideState, t: CountConfirmer.Transition, now: Long): List<TimerEvent> {
-        val events = mutableListOf<TimerEvent>()
-        // feedSide 已短路 t.from==null（基线建立非掉落）；守卫仅为让编译器收窄 t.from: Int?→Int
-        if (t.from == null) return events
+    private fun evaluateDrop(s: SideState, from: Int, t: CountConfirmer.Transition, events: MutableList<TimerEvent>) {
+        val window = maxOf(config.tuning.cascadeWindowMs, config.tuning.reboundRetractMs)
+        s.recentDrops.removeAll { t.firstSeenAtMs - it.seenAtMs > window }
+        val mark = judgeDrop(s, from, t, events)
+        s.recentDrops += mark
+        if (t.to == 0) s.lastZeroDrop = mark
+    }
+
+    /** 掉豆判定表（§7.2 D0-D5，按顺序短路）。返回本次掉落的可撤销记录。 */
+    private fun judgeDrop(
+        s: SideState,
+        from: Int,
+        t: CountConfirmer.Transition,
+        events: MutableList<TimerEvent>,
+    ): DropMark {
+        val seenAt = t.firstSeenAtMs
         val uncertain = t.gapMs > config.tuning.uncertainGapMs
-        val anchor = if (uncertain) t.lastOldSeenAtMs + t.gapMs / 2 else t.firstSeenAtMs
+        val anchor = if (uncertain) t.lastOldSeenAtMs + t.gapMs / 2 else seenAt
         val end = anchor + config.cooldownMs
+        val notTimed = DropMark(from, seenAt)
 
         if (t.gapMs > config.tuning.maxAnchorGapMs) {                        // D0
-            events += TimerEvent.AmbiguousDrop(s.side, t.from, t.to, anchor, "gap")
-            s.recentDrops.clear(); return events
+            events += TimerEvent.AmbiguousDrop(s.side, from, t.to, anchor, "gap")
+            return notTimed
         }
+        // 采样会漏掉扣豆链的中间值，链上每一步可能是 −1 也可能是 −2/−3，D1 与 D3 的口径必须一致
+        val chain = s.recentDrops.filter { seenAt - it.seenAtMs <= config.tuning.cascadeWindowMs }
         if (t.to == 0) {                                                      // D1
             val other = select(if (s.side == TimerSide.SELF) TimerSide.ENEMY else TimerSide.SELF)
-            if (other.lastZeroDropFirstSeenMs != Long.MIN_VALUE &&
-                abs(t.firstSeenAtMs - other.lastZeroDropFirstSeenMs) <= config.tuning.collapseWindowMs) {
+            val otherZero = other.lastZeroDrop
+            if (otherZero != null && abs(seenAt - otherZero.seenAtMs) <= config.tuning.collapseWindowMs) {
                 // 双侧近同时"掉到 0"=豆行整排消失（转场/结算）：
-                // 只回滚对侧"由那次归零创建"的计时（若仍是当前计时），更早的真实计时不连坐。
-                other.lastZeroDropTimer?.takeIf { it === other.timer }?.let { zt ->
-                    other.timer = zt.prevTimer
-                    other.prevTimer = zt.prevTimer?.prevTimer
-                    events += TimerEvent.TimerRetracted(other.side, "collapse", zt.endAtMs)
-                }
-                events += TimerEvent.AmbiguousDrop(s.side, t.from, t.to, anchor, "collapse")
-                s.recentDrops.clear(); return events
+                // 只回滚对侧"由那次归零创建"的计时，更早的真实计时不连坐。
+                refute(other, otherZero, "collapse", events)
+                // 本侧若是连续掉到 0，链上先起算的那次同样是整排消失的一部分
+                chain.asReversed().forEach { refute(s, it, "collapse", events) }
+                events += TimerEvent.AmbiguousDrop(s.side, from, t.to, anchor, "collapse")
+                return notTimed
             }
-            s.lastZeroDropFirstSeenMs = t.firstSeenAtMs
-            s.lastZeroDropTimer = null                       // 若 D5 真起了计时再回填
         }
         s.lastGainAnchorMs?.let { gainAt ->                                   // D2
             if (anchor - gainAt <= config.tuning.gainFlickerMs) {
-                events += TimerEvent.GainFlickerIgnored(s.side, t.from, t.to, anchor)
-                s.recentDrops.clear(); return events
+                events += TimerEvent.GainFlickerIgnored(s.side, from, t.to, anchor)
+                return notTimed
             }
         }
-        val chainDrops = s.recentDrops.count {                                // D3
-            it.toCount == it.fromCount - 1 && anchor - it.anchorMs <= config.tuning.cascadeWindowMs
+        if (t.to < from - 1 || chain.isNotEmpty()) {                          // D3
+            chain.asReversed().forEach { refute(s, it, "cascade", events) }
+            events += TimerEvent.MultiDrop(s.side, from, t.to, anchor)
+            return notTimed
         }
-        val isChainStep = t.to == t.from - 1 && chainDrops >= 1
-        if (t.to < t.from - 1 || isChainStep) {
-            if (isChainStep) {
-                retractTimersInWindow(s, anchor - config.tuning.cascadeWindowMs, now).forEach {
-                    events += TimerEvent.TimerRetracted(s.side, "cascade", it.endAtMs)
-                }
-            }
-            events += TimerEvent.MultiDrop(s.side, t.from, t.to, anchor)
-            s.recentDrops.clear(); return events
+        // D4 冷却先验：以首次目击时刻判余量——掉落不会晚于目击，确认被遮挡拖后不能"熬"过冷却
+        val running = s.timer
+        val remaining = running?.remaining(seenAt) ?: 0
+        if (running != null && remaining > config.tuning.cooldownGraceMs) {
+            s.timer = running.copy(altEndAtMs = end)
+            events += TimerEvent.CooldownDrop(s.side, from, t.to, anchor, remaining)
+            return DropMark(from, seenAt, altEndAtMs = end)
         }
-        var created: SideTimer? = null
-        val tm = s.timer                                                      // D4 冷却先验
-        if (tm != null && tm.remaining(now) > config.tuning.cooldownGraceMs) {
-            tm.altEndAtMs = end; tm.conflict = true
-            events += TimerEvent.CooldownDrop(s.side, t.from, t.to, anchor, tm.remaining(now))
-        } else {                                                              // D5 起算
-            created = startTimer(s, anchor, end, uncertain)
-            if (t.to == 0) s.lastZeroDropTimer = created      // 归零起的计时才纳入塌缩回滚
-            events += TimerEvent.SubstitutionStarted(
-                s.side, anchor, end, t.from, t.to, t.gapMs, uncertain,
-            )
-        }
-        s.recentDrops += DropMark(t.from, t.to, anchor, created)
-        return events
+        startTimer(s, anchor, end, uncertain)                                 // D5 起算
+        events += TimerEvent.SubstitutionStarted(s.side, anchor, end, from, t.to, t.gapMs, uncertain)
+        return DropMark(from, seenAt, startedAnchorMs = anchor)
     }
 
     /**
      * 涨豆落回到"当前计时那次掉落"的原水平且离该掉落锚点 ≤reboundRetractMs → 假掉落，回滚。
-     * 只回滚创建了当前计时的那次掉落；冷却冲突掉豆（created=null）不参与。
+     * 只回滚创建了当前计时的那次掉落；冷却冲突掉豆不参与。
      */
     private fun retractIfRebound(
         s: SideState,
@@ -328,50 +335,41 @@ class SubstitutionEngine(
         now: Long,
         events: MutableList<TimerEvent>,
     ): Boolean {
-        val lastDrop = s.recentDrops.lastOrNull { it.created != null } ?: return false
-        val tm = lastDrop.created!!
-        if (s.timer !== tm || tm.remaining(now) <= 0) return false   // 已换计时/已到期不回滚
-        if (t.firstSeenAtMs - lastDrop.anchorMs > config.tuning.reboundRetractMs) return false
-        if (t.to < lastDrop.fromCount) return false                  // 未弹回掉前水平
-        events += TimerEvent.TimerRetracted(s.side, "rebound", tm.endAtMs)
-        s.timer = tm.prevTimer
-        s.prevTimer = tm.prevTimer?.prevTimer
-        s.recentDrops.clear()
+        val tm = s.timer ?: return false
+        if (tm.remaining(now) <= 0) return false                     // 已到期不回滚
+        val drop = s.recentDrops.lastOrNull { it.startedAnchorMs == tm.anchorAtMs } ?: return false
+        if (t.firstSeenAtMs - tm.anchorAtMs > config.tuning.reboundRetractMs) return false
+        if (t.to < drop.fromCount) return false                      // 未弹回掉前水平
+        refute(s, drop, "rebound", events)
+        s.recentDrops.clear()                                        // 假掉落不得与随后的真掉落连成扣豆链
         return true
     }
 
-    /**
-     * 回滚锚点落在 (lo, now] 的连续在途计时，返回被回滚者。
-     * 链上锚点单调递减：只需从链头连续弹出——头部不在窗内则更深者必不在。
-     * 结束后重同步镜像不变量 s.prevTimer = s.timer?.prevTimer（单字段弹出会破坏它）。
-     */
-    private fun retractTimersInWindow(s: SideState, lo: Long, now: Long): List<SideTimer> {
-        val removed = mutableListOf<SideTimer>()
-        while (s.timer?.let { it.anchorAtMs in (lo + 1)..now } == true) {
-            removed += s.timer!!; s.timer = s.timer!!.prevTimer
+    /** 撤销一次被证伪掉落的后果：它起算的计时（仍是当前计时才动）恢复前任；它写入的备选截止作废。 */
+    private fun refute(s: SideState, drop: DropMark, reason: String, events: MutableList<TimerEvent>) {
+        val tm = s.timer ?: return
+        if (drop.startedAnchorMs == tm.anchorAtMs) {
+            s.timer = tm.prevTimer
+            events += TimerEvent.TimerRetracted(s.side, reason, tm.endAtMs)
+        } else if (drop.altEndAtMs != null && drop.altEndAtMs == tm.altEndAtMs) {
+            s.timer = tm.copy(altEndAtMs = null)
         }
-        s.prevTimer = s.timer?.prevTimer
-        return removed
     }
 
-    private fun startTimer(s: SideState, anchor: Long, end: Long, uncertain: Boolean): SideTimer {
-        val t = SideTimer(
+    private fun startTimer(s: SideState, anchor: Long, end: Long, uncertain: Boolean) {
+        s.timer = SideTimer(
             side = s.side, active = true, endAtMs = end, suspected = true,
-            anchorAtMs = anchor, eventAtMs = anchor,
-            uncertain = uncertain, prevTimer = s.timer,
+            anchorAtMs = anchor, eventAtMs = anchor, uncertain = uncertain,
+            // 证伪窗只有几百毫秒，回滚至多退一任；更早的前任留着只会让链表随对局无限变长
+            prevTimer = s.timer?.copy(prevTimer = null),
         )
-        s.prevTimer = s.timer
-        s.timer = t
-        return t
     }
 
     /** 持续非战斗超时：清计时与基线（比赛结束语义），等下一局重新建立。 */
     private fun matchEndReset() {
         for (s in listOf(self, enemy)) {
-            s.timer = null; s.prevTimer = null
-            s.confirmer.reset(); s.tracker.reset()
-            s.recentDrops.clear(); s.lastGainAnchorMs = null
-            s.lastZeroDropFirstSeenMs = Long.MIN_VALUE; s.lastZeroDropTimer = null
+            s.timer = null
+            s.clearEvidence()
         }
         emit(TimerEvent.BaselineReset(null, "match_end"))
     }
@@ -416,7 +414,7 @@ class TimerStateMachine(
     fun transition(event: LaunchEvent): TimerServiceState {
         state = when (event) {
             LaunchEvent.AppOpened -> when (state) {
-                TimerServiceState.DISABLED, TimerServiceState.NEEDS_PERMISSION ->
+                TimerServiceState.DISABLED, TimerServiceState.NEEDS_PERMISSION, TimerServiceState.ERROR ->
                     TimerServiceState.NEEDS_PERMISSION
                 else -> state
             }
@@ -436,7 +434,7 @@ class TimerStateMachine(
             LaunchEvent.Stop, LaunchEvent.Disabled -> TimerServiceState.DISABLED
             LaunchEvent.SessionLost -> when (state) {
                 TimerServiceState.MONITORING, TimerServiceState.WAITING_FOR_GAME,
-                TimerServiceState.PAUSED -> TimerServiceState.NEEDS_PERMISSION
+                TimerServiceState.PAUSED, TimerServiceState.NEEDS_CALIBRATION -> TimerServiceState.NEEDS_PERMISSION
                 else -> state
             }
             is LaunchEvent.Failed -> TimerServiceState.ERROR
