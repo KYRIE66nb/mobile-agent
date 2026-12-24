@@ -2,7 +2,9 @@ package xyz.chouxuewei.mobile_agent.model
 
 import java.io.File
 import java.net.URI
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
@@ -66,5 +68,18 @@ class IflytekSpeechTranscriptionGatewayTest {
         assertNotNull(request.requestUrl?.queryParameter("authorization"))
         assertEquals(URI(endpoint).host, request.requestUrl?.queryParameter("host"))
         assertTrue(request.requestUrl?.queryParameter("date").orEmpty().contains("GMT"))
+    }
+
+    /** 服务端主动关闭时必须回应关闭握手，否则 onClosed 永远不会到达，录音界面会一直等待。 */
+    @Test
+    fun `server closing early fails instead of waiting forever`() = runBlocking {
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) { webSocket.close(1000, "session timeout") }
+        }))
+        val config = IflytekSpeechTranscriptionConfig(server.url("/v2/iat").toString().replaceFirst("http", "ws"), "app-id", "api-key", "api-secret")
+        val failure = runCatching {
+            withTimeout(5_000) { IflytekSpeechTranscriptionGateway().transcribe(config, audio) }
+        }.exceptionOrNull()
+        assertTrue(failure.toString(), failure is IllegalStateException && failure !is CancellationException)
     }
 }

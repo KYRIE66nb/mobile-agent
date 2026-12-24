@@ -216,8 +216,10 @@ class VoiceInputController(
                 while (capturing) {
                     val count = record.read(buffer, 0, buffer.size)
                     if (count > 0) output.write(buffer, 0, count)
-                    if (SystemClock.elapsedRealtime() - recordingStartedAt >= MAX_RECORDING_MILLIS) {
-                        scope.launch { finish() }
+                    // 负值表示麦克风已失效（被抢占或断开），继续读只会空转；用已录到的内容收尾。
+                    if (count < 0 || SystemClock.elapsedRealtime() - recordingStartedAt >= MAX_RECORDING_MILLIS) {
+                        // 排队期间用户可能已松手并开始下一段，只结束自己这一段录音。
+                        scope.launch { if (recordingFile === file) finish() }
                         break
                     }
                 }
